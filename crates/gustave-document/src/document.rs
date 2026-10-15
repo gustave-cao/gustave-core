@@ -424,7 +424,7 @@ impl Transaction<'_> {
             for (k, v) in &o.props {
                 if let Value::Expr(src) = v {
                     if let Ok(mut e) = gustave_expr::parse(src) {
-                        if e.rename_reference(&old, new).is_ok_and(|n| n > 0) {
+                        if e.rename_prefix(&old, new).is_ok_and(|n| n > 0) {
                             rewrites.push((o.id, k.clone(), Value::Expr(e.to_string())));
                         }
                     }
