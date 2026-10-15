@@ -286,7 +286,8 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
         Command::Ops {
             cmd: OpsCmd::Describe { id },
         } => {
-            let spec = tk.registry
+            let spec = tk
+                .registry
                 .spec(&id)
                 .with_context(|| format!("unknown operation `{id}`"))?;
             if cli.json {
@@ -380,8 +381,9 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
             }
         }
         Command::Check { doc } => {
-            let mut session =
-                tk.session(load(&doc)?, "cli").with_policy(Policy::READ_ONLY);
+            let mut session = tk
+                .session(load(&doc)?, "cli")
+                .with_policy(Policy::READ_ONLY);
             let res = tk.registry.execute(
                 &mut session,
                 "core.check",
