@@ -286,15 +286,57 @@ fn signed_dist<S: Real>(v: &[S], p: Pt, a: Pt, b: Pt) -> S {
 }
 
 impl EqKind {
+    /// Signed quantity whose absolute value enters the residual, for the kinds that use
+    /// one (unsigned point-line distance, line tangency, internal circle tangency).
+    pub(crate) fn abs_arg(&self, v: &[f64]) -> Option<f64> {
+        match *self {
+            EqKind::PtLine {
+                p, a, b, abs: true, ..
+            } => Some(signed_dist(v, p, a, b)),
+            EqKind::LineTangent { a, b, center, .. } => Some(signed_dist(v, center, a, b)),
+            EqKind::CircleTangent {
+                r1,
+                r2,
+                internal: true,
+                ..
+            } => Some(radius(v, r1) - radius(v, r2)),
+            _ => None,
+        }
+    }
+
+    /// For unsigned point-line equations (point-line distance, line tangency): local slots of
+    /// the point (or circle center) and of the two line end points.
+    pub(crate) fn point_and_line(&self) -> Option<(Pt, Pt, Pt)> {
+        match *self {
+            EqKind::PtLine {
+                p, a, b, abs: true, ..
+            } => Some((p, a, b)),
+            EqKind::LineTangent { a, b, center, .. } => Some((center, a, b)),
+            _ => None,
+        }
+    }
+
+    /// Local slots of the two end points of a point-point distance equation.
+    pub(crate) fn distance_points(&self) -> Option<(Pt, Pt)> {
+        match *self {
+            EqKind::PtPt { p, q, .. } => Some((p, q)),
+            _ => None,
+        }
+    }
+
     /// Evaluates the residual on local parameter values `v`.
-    pub(crate) fn eval<S: Real>(&self, v: &[S]) -> S {
+    ///
+    /// `branch` selects how absolute values are evaluated: `0.0` uses `|x|`, `±1.0` forces
+    /// `±x` (used to steer the solver onto a given branch, see the solver's branch recovery).
+    pub(crate) fn eval<S: Real>(&self, v: &[S], branch: f64) -> S {
+        let absb = |x: S| if branch == 0.0 { x.abs() } else { x * branch };
         match *self {
             EqKind::Diff { a, b, c } => v[a as usize] - v[b as usize] - c,
             EqKind::Value { a, k, c } => v[a as usize] * k - c,
             EqKind::Mid { m, a, b } => v[m as usize] - (v[a as usize] + v[b as usize]) * 0.5,
             EqKind::PtLine { p, a, b, abs, c } => {
                 let d = signed_dist(v, p, a, b);
-                (if abs { d.abs() } else { d }) - c
+                (if abs { absb(d) } else { d }) - c
             }
             EqKind::PtPt { p, q, c } => {
                 let (px, py) = pt(v, p);
@@ -309,7 +351,7 @@ impl EqKind {
             EqKind::RadValue { r, k, c } => radius(v, r) * k - c,
             EqKind::EqualRad { r1, r2 } => radius(v, r1) - radius(v, r2),
             EqKind::LineTangent { a, b, center, r } => {
-                signed_dist(v, center, a, b).abs() - radius(v, r)
+                absb(signed_dist(v, center, a, b)) - radius(v, r)
             }
             EqKind::CircleTangent {
                 c1,
@@ -323,7 +365,7 @@ impl EqKind {
                 let d = norm(x2 - x1, y2 - y1);
                 let (r1, r2) = (radius(v, r1), radius(v, r2));
                 if internal {
-                    d - (r1 - r2).abs()
+                    d - absb(r1 - r2)
                 } else {
                     d - (r1 + r2)
                 }

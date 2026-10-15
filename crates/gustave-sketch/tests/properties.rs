@@ -156,12 +156,23 @@ fn check_random_sketch(
     Ok(())
 }
 
+/// Proptest configuration: 256 cases by default (`PROPTEST_CASES` overrides), with a
+/// reject budget that scales with the number of cases (`well_separated` filters ~10%).
+fn cases_config() -> ProptestConfig {
+    let cases: u32 = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    ProptestConfig {
+        cases,
+        max_global_rejects: cases.max(1024),
+        ..ProptestConfig::default()
+    }
+}
+
 proptest! {
     // 256 cases by default; override with the `PROPTEST_CASES` environment variable.
-    #![proptest_config(ProptestConfig::with_cases(
-        std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
-    ))]
-
+    #![proptest_config(cases_config())]
     /// Constraints measured on a random ground truth are solvable; starting from a perturbed
     /// configuration, the solver must satisfy all of them within 1e-9.
     #[test]
@@ -338,6 +349,23 @@ fn timing_large_chain_sketch() {
          (without freedom analysis {best_nofree:.2} ms)"
     );
     assert!(best < 50.0, "solve took {best} ms");
+
+    // Failure path: the same sketch with one conflicting dimension (rolled back).
+    let mut conflicting = base.clone();
+    let first = conflicting.entities().find_map(|(id, e)| match e.kind {
+        gustave_sketch::EntityKind::Line { start, end } => Some((LineId(id), start, end)),
+        _ => None,
+    });
+    let (_, a, b) = first.unwrap();
+    conflicting
+        .add_constraint(C::Distance { a, b, value: 25.0 })
+        .unwrap();
+    let t = Instant::now();
+    let r = conflicting.solve();
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    println!("conflicting variant: {ms:.2} ms, status {:?}", r.status);
+    assert!(!r.converged);
+    assert!(ms < 250.0, "conflicting solve took {ms} ms");
 }
 
 /// Regression (proptest seed `8c1172bc…`): the angle between a nearly vertical line and
@@ -361,5 +389,373 @@ fn regression_weakly_determined_angle() {
         Pick::Distance(4, 3),
         Pick::Angle(3, 4),
     ];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Regression (proptest seed `da0f5004…`): the noise moves point 3 across line 1 by more
+/// than the requested point-line distance (0.063 mm), so the unsigned distance equation
+/// starts on its mirror branch, where the rest of the (redundant but consistent) system has
+/// no solution. Requires the solver's branch recovery.
+#[test]
+fn regression_point_line_distance_wrong_branch() {
+    let truth = [
+        (0.0, 0.0),
+        (21.347737937007988, 31.104423414045222),
+        (-43.6145569770924, -28.514569381695416),
+        (16.922023394553253, 27.120461802874868),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[3] = (0.06345710664205298, -0.09934593786026252);
+    let picks = [
+        Pick::PointLine(3, 1),
+        Pick::Distance(0, 3),
+        Pick::VDist(5, 2),
+        Pick::Distance(2, 0),
+        Pick::VDist(3, 0),
+        Pick::Distance(2, 1),
+        Pick::Angle(2, 3),
+    ];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Regression (proptest seed `56b857f5…`): point 3 sits 0.18 mm above the fold of the
+/// distance constraint `|p3 - p0| = d` (horizontal offset fixed), with noise of the same
+/// order, and two angle constraints chained through it.
+#[test]
+fn regression_distance_near_fold() {
+    let truth = [
+        (0.0, 48.84005530150455),
+        (1.7202820925916569, 0.0),
+        (1.1240065964624362, 39.93455406979623),
+        (34.778884295225524, 49.01960608219518),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[0] = (0.0, 0.14724028802122285);
+    noise[3] = (0.0, -0.1343913679545921);
+    let picks = [
+        Pick::HDist(3, 4),
+        Pick::PointLine(5, 2),
+        Pick::VDist(5, 6),
+        Pick::Angle(5, 2),
+        Pick::Angle(3, 5),
+        Pick::Distance(0, 3),
+    ];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Regression (proptest seed `9948f9c0…`): the noise on point 3 rotates line 2 enough to
+/// move point 1 (far along the lever arm) across it. The unsigned point-line distance is then
+/// satisfied on its mirror branch while the signed angle constraint is not.
+#[test]
+fn regression_satisfied_wrong_branch_neighbour() {
+    let truth = [
+        (0.0, 0.0),
+        (38.59156206587123, -16.31037423777141),
+        (-34.73721073360702, -14.642395382433602),
+        (-18.759243819091456, -14.984072726459999),
+        (0.0, 20.950614494410964),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[3] = (0.0, -0.15302211060078702);
+    let picks = [Pick::Angle(6, 2), Pick::PointLine(6, 7)];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Regression (proptest seed `eec5d302…`): points 0, 1 and 3 are nearly collinear and the
+/// noise flips the triangle's orientation, putting two coupled point-line distances on their
+/// mirror branches at once.
+#[test]
+fn regression_coupled_wrong_branches() {
+    let truth = [
+        (49.34981272557967, -18.217616210562326),
+        (17.307548614589084, -31.632097207485742),
+        (-10.59098282001351, 23.107647471369354),
+        (-4.623070480783149, -40.88028379873457),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[3] = (0.1521905681431244, 0.0);
+    let picks = [
+        Pick::PointLine(3, 0),
+        Pick::VDist(5, 3),
+        Pick::Distance(2, 5),
+        Pick::PointLine(5, 3),
+        Pick::VDist(0, 1),
+        Pick::HDist(1, 5),
+    ];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Regression (unshrunk proptest seed `eec5d302…`): nearly collinear points 0, 1, 3 make the
+/// solution ill-conditioned (κ(J) ≈ 1e7); the solver used to crawl and hit the iteration cap.
+#[test]
+fn regression_ill_conditioned_solution() {
+    let truth = [
+        (49.34981272557967, -18.217616210562326),
+        (17.307548614589084, -31.632097207485742),
+        (-10.59098282001351, 23.107647471369354),
+        (-4.623070480783149, -40.88028379873457),
+    ];
+    let noise = [
+        (0.15736750012618594, -0.1715446440710361),
+        (-0.035214562321537614, 0.012196600338669364),
+        (-0.028447138181283475, -0.007904847236439017),
+        (0.1521905681431244, -0.009471877518887641),
+        (0.1616607394666128, 0.17664360158850917),
+        (0.00045830560007908646, 0.16396423177927943),
+        (-0.15824879606780162, -0.19468522682658052),
+        (-0.13387132928843204, -0.029619254973809492),
+    ];
+    let picks = [
+        Pick::PointLine(7, 0),
+        Pick::VDist(5, 3),
+        Pick::Angle(6, 1),
+        Pick::Distance(5, 1),
+        Pick::VDist(2, 6),
+        Pick::Distance(2, 5),
+        Pick::PointLine(5, 3),
+        Pick::PointLine(5, 1),
+        Pick::VDist(0, 7),
+        Pick::Angle(6, 5),
+        Pick::OnCircle,
+    ];
+    check_random_sketch(&truth, &noise, &picks, 9.052000093768367).unwrap();
+}
+
+/// Regression (unshrunk proptest seed `9948f9c0…`): like
+/// `regression_satisfied_wrong_branch_neighbour`, embedded in a larger sketch.
+#[test]
+fn regression_wrong_branch_in_larger_sketch() {
+    let truth = [
+        (39.14977469022554, 44.01476181063346),
+        (38.59156206587123, -16.31037423777141),
+        (-34.73721073360702, -14.642395382433602),
+        (-18.759243819091456, -14.984072726459999),
+        (-25.379342277378683, 20.950614494410964),
+    ];
+    let noise = [
+        (0.12485868325582397, -0.18751281802614797),
+        (-0.1725997552295677, -0.016831865906523302),
+        (-0.0900481988930788, -0.002590170421234507),
+        (0.17860346593752022, -0.15302211060078702),
+        (0.07026247540962001, 0.06928482705180673),
+        (-0.11298321963064877, 0.15462106504717546),
+        (-0.0979848819411802, 0.08474414647828706),
+        (-0.05340229040452301, -0.01911722124693196),
+    ];
+    let picks = [
+        Pick::OnCircle,
+        Pick::Angle(6, 2),
+        Pick::PointLine(6, 7),
+        Pick::Distance(2, 2),
+        Pick::OnCircle,
+        Pick::HDist(7, 3),
+        Pick::PointLine(3, 1),
+        Pick::VDist(4, 0),
+        Pick::HDist(7, 2),
+    ];
+    check_random_sketch(&truth, &noise, &picks, 16.80393527162447).unwrap();
+}
+
+/// Regression (proptest seed `e2db8b66…`): the noise on points 2 and 3 swings line 2 past
+/// the fixed point 0 (lever arm ≈ 6), so the unsigned point-line distance starts on its
+/// mirror branch, coupled with two signed angle constraints.
+#[test]
+fn regression_lever_arm_wrong_branch() {
+    let truth = [
+        (26.006263335181004, -47.91414436448448),
+        (-20.637689437795117, 0.0),
+        (-8.218010076640462, 7.4650487280302436),
+        (-3.009324286889268, -1.2325077446947204),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[0] = (-0.013079223324079226, 0.0);
+    noise[1] = (0.16411702489644872, 0.07912576085501044);
+    noise[2] = (0.0, -0.14885137854932715);
+    noise[3] = (0.19038504662908298, -0.1000229197685332);
+    let picks = [
+        Pick::Distance(0, 0),
+        Pick::Angle(3, 0),
+        Pick::Distance(0, 2),
+        Pick::Angle(6, 0),
+        Pick::PointLine(0, 6),
+    ];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Regression (proptest seed `86dc0e24…`): point 2 lies almost exactly on line 0
+/// (point-line distance ≈ 0) and the angle between lines 0 and 1 is ≈ π; the noise flips the
+/// side.
+#[test]
+fn regression_almost_collinear_point_on_line() {
+    let truth = [
+        (-32.77565628370154, -11.64816138120888),
+        (34.3820161186862, 27.81314300221365),
+        (-45.63116000771059, -19.20178668901176),
+        (0.0, 0.0),
+        (0.0, -46.022307176006656),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[0] = (0.0, -0.1563743782738965);
+    noise[2] = (0.0, 0.06676080644208639);
+    let picks = [
+        Pick::Angle(0, 1),
+        Pick::Distance(1, 3),
+        Pick::PointLine(7, 5),
+    ];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Regression (proptest seed `34b8a3e7…`): point 4 starts across line 2 (distance
+/// 0.094 mm), with three chained angle constraints.
+#[test]
+fn regression_wrong_branch_with_angle_chain() {
+    let truth = [
+        (24.918714682604815, -30.733005959955598),
+        (44.5863843554391, 0.0),
+        (16.1269253162444, -29.376864661718937),
+        (-48.6047552417057, -45.758263719791806),
+        (35.579811397619245, -24.352661038625488),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[1] = (0.0, -0.03369162926386791);
+    noise[2] = (-0.18839925529848855, -0.04802971946882521);
+    noise[3] = (-0.019986352378690283, 0.10280730090474978);
+    noise[4] = (-0.14546374584512553, -0.18494354110494524);
+    let picks = [
+        Pick::Angle(0, 2),
+        Pick::VDist(4, 6),
+        Pick::OnCircle,
+        Pick::VDist(4, 7),
+        Pick::Angle(5, 1),
+        Pick::PointLine(4, 7),
+        Pick::Angle(3, 5),
+        Pick::Distance(2, 0),
+        Pick::HDist(0, 1),
+    ];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Regression (proptest seed `c493ee50…`): after the first step the residual is tiny but the
+/// solution lies ~1.3 mm away along a curved, nearly singular valley; the trust region has to
+/// creep along it and used to hit the 100-iteration cap.
+#[test]
+fn regression_curved_valley() {
+    let truth = [
+        (7.651591012005658, 33.140045059030086),
+        (-49.64321730640692, 17.476040805130943),
+        (-12.409289577273622, 20.02802714033834),
+        (-4.774782403638075, 22.381466041255823),
+        (0.0, 0.0),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[0] = (0.06985413084643408, 0.0);
+    noise[2] = (-0.17869768882800466, -0.11203105147058973);
+    noise[3] = (-0.1813004406968496, 0.0);
+    let picks = [
+        Pick::VDist(3, 0),
+        Pick::PointLine(0, 7),
+        Pick::HDist(0, 6),
+        Pick::PointLine(0, 1),
+        Pick::Angle(5, 4),
+        Pick::Angle(2, 4),
+        Pick::PointLine(2, 5),
+    ];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Regression (proptest seed `cb4bb73a…`): point 2 starts 0.12 mm across line 0 while the
+/// requested distance is 0.028 mm, in a 6-point sketch with an angle and several offsets.
+/// The restart with the correct sign has to follow a long curved valley (needs geodesic
+/// acceleration).
+#[test]
+fn regression_wrong_branch_six_points() {
+    let truth = [
+        (-11.013906511369411, 40.40922386175951),
+        (22.35140618555074, 46.91521177138499),
+        (-41.002631124805816, 34.589808439637125),
+        (40.13487841919487, 26.644700185951475),
+        (0.6941296321925347, -18.662138081440233),
+        (-47.8220280311077, -44.80685076115527),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[0] = (0.012328679447795188, 0.11078270609313304);
+    noise[1] = (-0.016871849209945278, -0.18802281950197217);
+    noise[2] = (-0.03079926426621083, 0.012738642958580028);
+    noise[3] = (-0.06545607260402171, 0.14013502356875732);
+    noise[4] = (0.10042038179374091, 0.060099534247648384);
+    noise[5] = (0.03303325645273554, -0.19819274889311914);
+    let picks = [
+        Pick::PointLine(2, 3),
+        Pick::Angle(1, 4),
+        Pick::VDist(4, 6),
+        Pick::HDist(2, 4),
+        Pick::PointLine(5, 1),
+        Pick::OnCircle,
+        Pick::HDist(2, 6),
+        Pick::PointLine(2, 6),
+        Pick::HDist(6, 5),
+        Pick::VDist(5, 0),
+    ];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Regression: point 1 starts 0.19 mm across line 2 (requested distance 0.18 mm) with a
+/// signed angle between lines 1 and 2.
+#[test]
+fn regression_point_line_flip_with_angle() {
+    let truth = [
+        (0.0, -19.24407801682725),
+        (27.05499906173346, 1.3445825571513026),
+        (7.142964992117567, 33.49647480999645),
+        (1.9118470727991044, 42.034092025602924),
+        (-14.489844221464814, 0.0),
+        (-42.154166805838564, -30.962403999126128),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[1] = (-0.15354127570062723, 0.0);
+    noise[2] = (0.15668685037760965, -0.15659216036632018);
+    let picks = [Pick::HDist(7, 2), Pick::PointLine(7, 2), Pick::Angle(7, 2)];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Regression: point 5 starts 0.008 mm on the wrong side of line 0 (requested distance
+/// 0.20 mm), with a vertical offset and a signed angle between lines 0 and 5.
+#[test]
+fn regression_point_line_flip_small_sketch() {
+    let truth = [
+        (6.872075346802824, 16.373324540930614),
+        (27.322818384984995, 31.34365000340154),
+        (0.0, 0.0),
+        (0.0, -36.39185481421304),
+        (0.0, -10.537959102612842),
+        (38.29913794591242, 39.1251273813949),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[0] = (-0.1297352635124445, -0.07332226951255726);
+    noise[1] = (-0.12340203362155547, -0.19148664392131173);
+    noise[5] = (-0.03256960481647401, 0.08374472511155229);
+    let picks = [Pick::PointLine(5, 0), Pick::VDist(0, 5), Pick::Angle(0, 5)];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Known limitation: point 2 starts 0.05 mm on the wrong side of line 3 (requested
+/// 0.038 mm) with a signed angle between the nearly collinear lines 2 and 3, and both line
+/// ends perturbed by ~0.25 mm (about 6x the feature size). The two equations are nearly
+/// dependent (`distance ≈ length · sin(angle)`), so the only direction the linearisation
+/// offers is a long, accurately predicted descent away from the ground truth towards a
+/// spurious minimum; even a start reflected onto the correct side follows it.
+#[test]
+#[ignore = "known limitation: start outside the basin of a near-degenerate solution"]
+fn regression_point_line_flip_two_constraints() {
+    let truth = [
+        (42.442894861470656, -39.931963546096455),
+        (0.0, 0.0),
+        (-19.623017070453432, -14.483111063522625),
+        (-13.076226123120366, -17.204288961189125),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[2] = (-0.14448766761600235, -0.1283309585940637);
+    noise[3] = (0.19166416959737145, -0.15865468536629515);
+    let picks = [Pick::Angle(6, 3), Pick::HDist(4, 4), Pick::PointLine(6, 3)];
     check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
 }

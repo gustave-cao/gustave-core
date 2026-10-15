@@ -233,14 +233,20 @@ impl OrderedQr {
     /// when there are too many dependent equations for the dense small solve.
     pub fn least_squares_step(&self, r: &[f64]) -> Vec<f64> {
         let k = self.rank();
-        let d = self.dependent.len();
+        let neg = |v: &[f64]| v.iter().map(|x| -x).collect::<Vec<_>>();
         let mut b: Vec<f64> = self.selected.iter().map(|&j| r[j]).collect();
-        if d == 0 || d > 96 || k == 0 {
-            return self.min_norm_solve(&b.iter().map(|v| -v).collect::<Vec<_>>());
-        }
-        // Rows of W (padded to k).
-        let w: Vec<Vec<f64>> = self
+        // Zero rows (e.g. a distance between a point and itself) carry no information.
+        let deps: Vec<(usize, usize)> = self
             .dependent
+            .iter()
+            .copied()
+            .filter(|&(j, _)| self.col_norm[j] > 0.0)
+            .collect();
+        let d = deps.len();
+        if d == 0 || d > 96 || k == 0 {
+            return self.min_norm_solve(&neg(&b));
+        }
+        let w: Vec<Vec<f64>> = deps
             .iter()
             .map(|&(j, kj)| {
                 let mut row = self.dependency(j, kj);
@@ -249,10 +255,9 @@ impl OrderedQr {
             })
             .collect();
         if w.iter().flatten().any(|v| !v.is_finite()) {
-            return self.min_norm_solve(&b.iter().map(|v| -v).collect::<Vec<_>>());
+            return self.min_norm_solve(&neg(&b));
         }
-        // b = r_S + Wᵀ r_D.
-        for (row, &(j, _)) in w.iter().zip(&self.dependent) {
+        for (row, &(j, _)) in w.iter().zip(&deps) {
             for (bl, wl) in b.iter_mut().zip(row) {
                 *bl += wl * r[j];
             }
@@ -272,10 +277,7 @@ impl OrderedQr {
                 *ul -= wl * ti;
             }
         }
-        for ul in &mut u {
-            *ul = -*ul;
-        }
-        self.min_norm_solve(&u)
+        self.min_norm_solve(&neg(&u))
     }
 
     /// Expresses dependent column `j` (rejected at rank `k`) as a combination of the accepted
@@ -296,6 +298,50 @@ impl OrderedQr {
     /// Number of unknowns.
     pub fn n(&self) -> usize {
         self.n
+    }
+}
+
+/// Cholesky factorisation `A = L Lᵀ` of a symmetric positive-definite matrix, in place.
+///
+/// Since `A` is symmetric its buffer can be read row-major; the factor `L` is written
+/// row-major in the lower triangle (`L[i][k]` at `data[i * n + k]`, `k <= i`) so that the
+/// inner products run over contiguous memory. Returns `false` if the matrix is not
+/// (numerically) positive definite.
+pub(crate) fn cholesky(a: &mut Mat) -> bool {
+    let n = a.rows;
+    let d = &mut a.data;
+    let mut lj = Vec::with_capacity(n);
+    for j in 0..n {
+        let row_j = &mut d[j * n..j * n + n];
+        let diag = row_j[j] - row_j[..j].iter().map(|v| v * v).sum::<f64>();
+        if diag <= 0.0 || !diag.is_finite() {
+            return false;
+        }
+        let ljj = diag.sqrt();
+        row_j[j] = ljj;
+        lj.clear();
+        lj.extend_from_slice(&row_j[..j]);
+        for i in j + 1..n {
+            let row_i = &mut d[i * n..i * n + n];
+            let s = row_i[j] - row_i[..j].iter().zip(&lj).map(|(x, y)| x * y).sum::<f64>();
+            row_i[j] = s / ljj;
+        }
+    }
+    true
+}
+
+/// Solves `L Lᵀ x = b` in place given the factor from [`cholesky`].
+pub(crate) fn cholesky_solve(l: &Mat, b: &mut [f64]) {
+    let n = l.rows;
+    let d = &l.data;
+    for i in 0..n {
+        let row = &d[i * n..i * n + i];
+        let s = b[i] - row.iter().zip(&b[..i]).map(|(x, y)| x * y).sum::<f64>();
+        b[i] = s / d[i * n + i];
+    }
+    for i in (0..n).rev() {
+        let s: f64 = b[i] - (i + 1..n).map(|k| d[k * n + i] * b[k]).sum::<f64>();
+        b[i] = s / d[i * n + i];
     }
 }
 
@@ -403,6 +449,17 @@ mod tests {
         let qr = OrderedQr::new(a, 1e-10);
         let (dx, _) = qr.min_norm_step(&[-2.0]);
         assert!((dx[0] - 1.0).abs() < 1e-12 && (dx[1] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cholesky_roundtrip() {
+        let mut m = Mat::zeros(2, 2);
+        m.data.copy_from_slice(&[4.0, 2.0, 2.0, 3.0]);
+        assert!(cholesky(&mut m));
+        let mut b = [2.0, 1.0];
+        cholesky_solve(&m, &mut b);
+        // 4x + 2y = 2, 2x + 3y = 1 -> x = 0.5, y = 0.
+        assert!((b[0] - 0.5).abs() < 1e-12 && b[1].abs() < 1e-12);
     }
 
     #[test]
