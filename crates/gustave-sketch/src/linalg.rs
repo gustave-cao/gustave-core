@@ -214,6 +214,70 @@ impl OrderedQr {
         (dx, z)
     }
 
+    /// Least-norm solution of `J_S dx = u` (`u[l]` corresponds to equation `selected[l]`).
+    pub fn min_norm_solve(&self, u: &[f64]) -> Vec<f64> {
+        let z = self.solve_rt(u);
+        let mut dx = vec![0.0; self.n];
+        dx[..z.len()].copy_from_slice(&z);
+        self.apply_q(&mut dx);
+        dx
+    }
+
+    /// Least-squares, least-norm Gauss–Newton step over *all* equations:
+    /// `argmin ‖J dx + r‖` of minimal norm.
+    ///
+    /// The dependent rows satisfy `J_D = W J_S` (rows of `W` from [`OrderedQr::dependency`]).
+    /// With `u = J_S dx` the problem becomes `min ‖u + r_S‖² + ‖W u + r_D‖²`, i.e.
+    /// `(I + WᵀW) u = -(r_S + Wᵀ r_D)`, solved through the Woodbury identity with a small
+    /// `d × d` system (`d` = number of dependent equations). Falls back to the subset step
+    /// when there are too many dependent equations for the dense small solve.
+    pub fn least_squares_step(&self, r: &[f64]) -> Vec<f64> {
+        let k = self.rank();
+        let d = self.dependent.len();
+        let mut b: Vec<f64> = self.selected.iter().map(|&j| r[j]).collect();
+        if d == 0 || d > 96 || k == 0 {
+            return self.min_norm_solve(&b.iter().map(|v| -v).collect::<Vec<_>>());
+        }
+        // Rows of W (padded to k).
+        let w: Vec<Vec<f64>> = self
+            .dependent
+            .iter()
+            .map(|&(j, kj)| {
+                let mut row = self.dependency(j, kj);
+                row.resize(k, 0.0);
+                row
+            })
+            .collect();
+        if w.iter().flatten().any(|v| !v.is_finite()) {
+            return self.min_norm_solve(&b.iter().map(|v| -v).collect::<Vec<_>>());
+        }
+        // b = r_S + Wᵀ r_D.
+        for (row, &(j, _)) in w.iter().zip(&self.dependent) {
+            for (bl, wl) in b.iter_mut().zip(row) {
+                *bl += wl * r[j];
+            }
+        }
+        // (I + WᵀW)⁻¹ b = b - Wᵀ (I + W Wᵀ)⁻¹ W b.
+        let wb: Vec<f64> = w.iter().map(|row| dot(row, &b)).collect();
+        let mut m = vec![0.0; d * d];
+        for i in 0..d {
+            for j in 0..d {
+                m[i * d + j] = dot(&w[i], &w[j]) + if i == j { 1.0 } else { 0.0 };
+            }
+        }
+        let t = sym_pinv_solve(&m, d, &wb, 1e-14);
+        let mut u = b;
+        for (row, ti) in w.iter().zip(&t) {
+            for (ul, wl) in u.iter_mut().zip(row) {
+                *ul -= wl * ti;
+            }
+        }
+        for ul in &mut u {
+            *ul = -*ul;
+        }
+        self.min_norm_solve(&u)
+    }
+
     /// Expresses dependent column `j` (rejected at rank `k`) as a combination of the accepted
     /// columns `selected[0..k]`. Returns the coefficients.
     pub fn dependency(&self, j: usize, k: usize) -> Vec<f64> {
@@ -232,45 +296,6 @@ impl OrderedQr {
     /// Number of unknowns.
     pub fn n(&self) -> usize {
         self.n
-    }
-}
-
-/// Cholesky factorisation of a symmetric positive-definite matrix (lower, in place).
-/// Returns `false` if the matrix is not positive definite.
-pub(crate) fn cholesky(a: &mut Mat) -> bool {
-    let n = a.rows;
-    for j in 0..n {
-        let mut d = a.data[j * n + j];
-        for k in 0..j {
-            let l = a.data[k * n + j];
-            d -= l * l;
-        }
-        if d <= 0.0 || !d.is_finite() {
-            return false;
-        }
-        let d = d.sqrt();
-        a.data[j * n + j] = d;
-        for i in j + 1..n {
-            let mut s = a.data[j * n + i];
-            for k in 0..j {
-                s -= a.data[k * n + i] * a.data[k * n + j];
-            }
-            a.data[j * n + i] = s / d;
-        }
-    }
-    true
-}
-
-/// Solves `L Lᵀ x = b` given the Cholesky factor from [`cholesky`].
-pub(crate) fn cholesky_solve(l: &Mat, b: &mut [f64]) {
-    let n = l.rows;
-    for i in 0..n {
-        let s: f64 = b[i] - (0..i).map(|k| l.data[k * n + i] * b[k]).sum::<f64>();
-        b[i] = s / l.data[i * n + i];
-    }
-    for i in (0..n).rev() {
-        let s: f64 = b[i] - (i + 1..n).map(|k| l.data[i * n + k] * b[k]).sum::<f64>();
-        b[i] = s / l.data[i * n + i];
     }
 }
 
@@ -378,17 +403,6 @@ mod tests {
         let qr = OrderedQr::new(a, 1e-10);
         let (dx, _) = qr.min_norm_step(&[-2.0]);
         assert!((dx[0] - 1.0).abs() < 1e-12 && (dx[1] - 1.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn cholesky_roundtrip() {
-        let mut m = Mat::zeros(2, 2);
-        m.data.copy_from_slice(&[4.0, 2.0, 2.0, 3.0]);
-        assert!(cholesky(&mut m));
-        let mut b = [2.0, 1.0];
-        cholesky_solve(&m, &mut b);
-        // 4x + 2y = 2, 2x + 3y = 1 -> x = 0.5, y = 0.
-        assert!((b[0] - 0.5).abs() < 1e-12 && b[1].abs() < 1e-12);
     }
 
     #[test]

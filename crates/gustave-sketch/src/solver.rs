@@ -5,12 +5,14 @@
 //! 1. Every constraint is lowered into scalar equations `f_i(x) = 0` (see `equation.rs`).
 //! 2. Free parameters are grouped into connected components (union-find over the
 //!    parameters shared by equations); each component is solved independently.
-//! 3. Each component is solved by a damped Gauss–Newton iteration. The step is the
-//!    *least-norm* solution of the linearised system `J dx = -r`, obtained from an ordered,
+//! 3. Each component is solved by Gauss–Newton iterations. The step is the *least-norm*
+//!    solution of the linearised system `J dx = -r`, obtained from an ordered,
 //!    rank-revealing Householder QR factorisation of `Jᵀ`. Least-norm steps keep
-//!    under-constrained geometry as close as possible to where it was. A backtracking line
-//!    search on `‖r‖²` is used; if it fails, a Levenberg–Marquardt step
-//!    `dx = -Jᵀ (J Jᵀ + λI)⁻¹ r` with increasing `λ` is tried.
+//!    under-constrained geometry as close as possible to where it was. The iteration is
+//!    globalised by a dogleg trust region (Powell): the step is blended with the steepest
+//!    descent (Cauchy) step and limited to a radius adapted from the ratio between the
+//!    actual and predicted decrease of `‖r‖²`. A component is only declared unsolvable once
+//!    the trust region has collapsed (true stall).
 //! 4. After convergence the Jacobian is factorised once more to obtain the rank (hence the
 //!    remaining degrees of freedom), the dependent (redundant or conflicting) equations with
 //!    the equations they depend on, and an orthonormal basis of the null space of `J`, from
@@ -24,7 +26,7 @@ use crate::entity::EntityKind;
 use crate::equation::{Dual, EqSource, Equation, MAX_LOCAL, Real};
 use crate::error::SketchError;
 use crate::ids::{ConstraintId, EntityId, ParamId, PointId};
-use crate::linalg::{Mat, OrderedQr, cholesky, cholesky_solve, sym_eigen, sym_pinv_solve};
+use crate::linalg::{Mat, OrderedQr, sym_eigen, sym_pinv_solve};
 use crate::sketch::Sketch;
 use gustave_math::Point2;
 use serde::{Deserialize, Serialize};
@@ -225,6 +227,10 @@ impl System<'_> {
     }
 }
 
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
 fn max_abs(v: &[f64]) -> f64 {
     v.iter().fold(0.0f64, |a, &x| a.max(x.abs()))
 }
@@ -259,33 +265,19 @@ impl Solver<'_> {
         self.opts.tolerance.max(1e-14 * s)
     }
 
-    /// Levenberg–Marquardt fallback step `dx = -Jᵀ (J Jᵀ + λI)⁻¹ r`.
-    fn lm_step(jt: &Mat, r: &[f64], lambda: f64) -> Option<Vec<f64>> {
-        let m = jt.cols;
-        let mut a = Mat::zeros(m, m);
-        for i in 0..m {
-            for j in 0..=i {
-                let d: f64 = jt.col(i).iter().zip(jt.col(j)).map(|(a, b)| a * b).sum();
-                a.data[j * m + i] = d;
-                a.data[i * m + j] = d;
-            }
-            a.data[i * m + i] += lambda;
-        }
-        if !cholesky(&mut a) {
-            return None;
-        }
-        let mut y = r.to_vec();
-        cholesky_solve(&a, &mut y);
-        let mut dx = vec![0.0; jt.rows];
-        for (j, yj) in y.iter().enumerate() {
-            for (d, g) in dx.iter_mut().zip(jt.col(j)) {
-                *d -= g * yj;
-            }
-        }
-        Some(dx)
+    /// Initial trust-region radius for a component at scale `s`.
+    fn initial_radius(s: f64) -> f64 {
+        1.0 + 0.1 * s
     }
 
-    /// Hard-only damped Gauss–Newton with least-norm steps.
+    /// Hard-only Gauss–Newton with least-norm steps, globalised by a dogleg trust region.
+    ///
+    /// The Gauss–Newton step is only trusted within a radius `Δ` that is adapted from the
+    /// ratio between the actual and the predicted decrease of `‖r‖²`. This matters for
+    /// weakly determined parameters (e.g. an angle on a nearly degenerate lever arm), where
+    /// the linearisation predicts huge steps that land on the wrong side of the geometry and
+    /// can drift towards a spurious asymptotic minimum; a plain line search accepts such
+    /// steps as soon as the other equations improve.
     fn solve_hard(&self, comp: &Component, x: &mut [f64]) -> CompOutcome {
         let n = comp.params.len();
         let mut iterations = 0;
@@ -293,10 +285,10 @@ impl Solver<'_> {
             return CompOutcome { iterations };
         }
         let mut trial = x.to_vec();
-        for _ in 0..self.opts.max_iterations {
-            let r = self.sys.residuals(&comp.hard, x);
+        let mut radius = Self::initial_radius(self.scale(comp, x));
+        let mut r = self.sys.residuals(&comp.hard, x);
+        'outer: for _ in 0..self.opts.max_iterations {
             let scale = self.scale(comp, x);
-            let tol = self.tol(scale);
             let conv = (1e-3 * self.opts.tolerance).max(64.0 * f64::EPSILON * scale);
             let rmax = max_abs(&r);
             if rmax <= conv || !rmax.is_finite() {
@@ -304,44 +296,72 @@ impl Solver<'_> {
             }
             iterations += 1;
             let jt = self.sys.jacobian_t(&comp.hard, n, x);
+            // Gradient of ½‖r‖² and Cauchy (steepest descent) step.
+            let mut g = vec![0.0; n];
+            for (j, rj) in r.iter().enumerate() {
+                for (gi, a) in g.iter_mut().zip(jt.col(j)) {
+                    *gi += a * rj;
+                }
+            }
+            let gg = sq_norm(&g);
+            let jg: f64 = (0..jt.cols).map(|j| dot(jt.col(j), &g).powi(2)).sum();
+            if gg == 0.0 || jg == 0.0 || !gg.is_finite() {
+                break; // Stationary point: nothing more can be gained.
+            }
+            let cauchy: Vec<f64> = g.iter().map(|gi| -gi * gg / jg).collect();
             let qr = OrderedQr::new(jt.clone(), self.opts.rank_tolerance);
-            let (dx, _) = qr.min_norm_step(&r);
+            let gn = qr.least_squares_step(&r);
+            let gn_ok = gn.iter().all(|d| d.is_finite());
+            let gn_len = sq_norm(&gn).sqrt();
+            let c_len = sq_norm(&cauchy).sqrt();
             let phi0 = sq_norm(&r);
-            let mut accepted = false;
-            if dx.iter().all(|d| d.is_finite()) {
-                let mut alpha = 1.0;
-                for _ in 0..12 {
-                    trial.copy_from_slice(x);
-                    self.apply(comp, &mut trial, &dx, alpha);
-                    let phi = sq_norm(&self.sys.residuals(&comp.hard, &trial));
-                    if phi.is_finite() && phi < phi0 * (1.0 - 1e-4 * alpha) {
-                        accepted = true;
-                        break;
+            loop {
+                // Dogleg step within the trust radius.
+                let dx: Vec<f64> = if gn_ok && gn_len <= radius {
+                    gn.clone()
+                } else if !gn_ok || c_len >= radius {
+                    cauchy.iter().map(|c| c * radius / c_len).collect()
+                } else {
+                    // Find tau in [0, 1] with |cauchy + tau (gn - cauchy)| = radius.
+                    let d: Vec<f64> = gn.iter().zip(&cauchy).map(|(a, b)| a - b).collect();
+                    let (a, b, c) = (
+                        sq_norm(&d),
+                        2.0 * dot(&cauchy, &d),
+                        c_len * c_len - radius * radius,
+                    );
+                    let tau =
+                        ((-b + (b * b - 4.0 * a * c).max(0.0).sqrt()) / (2.0 * a)).clamp(0.0, 1.0);
+                    cauchy.iter().zip(&d).map(|(c, d)| c + tau * d).collect()
+                };
+                let step = sq_norm(&dx).sqrt();
+                let pred = phi0
+                    - (0..jt.cols)
+                        .map(|j| (r[j] + dot(jt.col(j), &dx)).powi(2))
+                        .sum::<f64>();
+                trial.copy_from_slice(x);
+                self.apply(comp, &mut trial, &dx, 1.0);
+                let rt = self.sys.residuals(&comp.hard, &trial);
+                let phi = sq_norm(&rt);
+                let rho = if pred > 0.0 {
+                    (phi0 - phi) / pred
+                } else {
+                    -1.0
+                };
+                if phi.is_finite() && rho > 1e-4 && phi < phi0 {
+                    if rho > 0.75 && step >= 0.99 * radius {
+                        radius *= 4.0;
+                    } else if rho < 0.25 {
+                        radius = 0.25 * step;
                     }
-                    alpha *= 0.5;
+                    x.copy_from_slice(&trial);
+                    r = rt;
+                    break;
+                }
+                radius = 0.25 * step.min(radius);
+                if radius <= 1e-14 * scale {
+                    break 'outer; // Truly stalled.
                 }
             }
-            if !accepted && rmax > tol {
-                // Levenberg–Marquardt fallback with increasing damping.
-                let mut lambda =
-                    1e-6 * (1.0 + (0..jt.cols).map(|j| sq_norm(jt.col(j))).sum::<f64>());
-                for _ in 0..12 {
-                    if let Some(dx) = Self::lm_step(&jt, &r, lambda) {
-                        trial.copy_from_slice(x);
-                        self.apply(comp, &mut trial, &dx, 1.0);
-                        let phi = sq_norm(&self.sys.residuals(&comp.hard, &trial));
-                        if phi.is_finite() && phi < phi0 * (1.0 - 1e-6) {
-                            accepted = true;
-                            break;
-                        }
-                    }
-                    lambda *= 10.0;
-                }
-            }
-            if !accepted {
-                break;
-            }
-            x.copy_from_slice(&trial);
         }
         CompOutcome { iterations }
     }

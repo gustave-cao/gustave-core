@@ -39,8 +39,128 @@ fn well_separated(pts: &[(f64, f64)]) -> bool {
     true
 }
 
+/// Builds a sketch whose constraints are measured on the ground truth `truth`, starts the
+/// points from `truth + noise`, solves it and checks that every constraint is satisfied.
+fn check_random_sketch(
+    truth: &[(f64, f64)],
+    noise: &[(f64, f64)],
+    picks: &[Pick],
+    radius: f64,
+) -> Result<(), TestCaseError> {
+    let n = truth.len();
+    let tp: Vec<Point2> = truth.iter().map(|&(x, y)| Point2::new(x, y)).collect();
+    let mut s = Sketch::new();
+    let pts: Vec<PointId> = (0..n)
+        .map(|i| s.add_point(Point2::new(tp[i].x + noise[i].0, tp[i].y + noise[i].1)))
+        .collect();
+    let lines: Vec<LineId> = (0..n)
+        .map(|i| s.add_line(pts[i], pts[(i + 1) % n]).unwrap())
+        .collect();
+    let tline = |i: usize| (tp[i], tp[(i + 1) % n]);
+    let center = s.add_point(Point2::new(tp[0].x + 0.1, tp[0].y - 0.1));
+    let circ: CircularId = s.add_circle(center, radius + 0.15).unwrap().into();
+    // Ground truth: circle centred on point 0 with the given radius.
+    s.add_constraint(C::Coincident {
+        a: center,
+        b: pts[0],
+    })
+    .unwrap();
+    s.add_constraint(C::Radius {
+        circle: circ,
+        value: radius,
+    })
+    .unwrap();
+    s.add_constraint(C::Fixed {
+        point: pts[0],
+        at: tp[0],
+    })
+    .unwrap();
+    let mut on_circle_used = false;
+    for pk in picks.iter().cloned() {
+        let c = match pk {
+            Pick::Distance(a, b) if a % n != b % n => {
+                let (a, b) = (a % n, b % n);
+                C::Distance {
+                    a: pts[a],
+                    b: pts[b],
+                    value: tp[a].distance(tp[b]),
+                }
+            }
+            Pick::HDist(a, b) => {
+                let (a, b) = (a % n, b % n);
+                C::HorizontalDistance {
+                    a: pts[a],
+                    b: pts[b],
+                    value: tp[b].x - tp[a].x,
+                }
+            }
+            Pick::VDist(a, b) => {
+                let (a, b) = (a % n, b % n);
+                C::VerticalDistance {
+                    a: pts[a],
+                    b: pts[b],
+                    value: tp[b].y - tp[a].y,
+                }
+            }
+            Pick::Angle(a, b) if a % n != b % n => {
+                let (a, b) = (a % n, b % n);
+                let (p1, q1) = tline(a);
+                let (p2, q2) = tline(b);
+                let value = (q1 - p1).angle_to(q2 - p2);
+                C::Angle {
+                    a: lines[a],
+                    b: lines[b],
+                    value,
+                }
+            }
+            Pick::PointLine(p, l) if p % n != l % n && p % n != (l + 1) % n => {
+                let (p, l) = (p % n, l % n);
+                let (a, b) = tline(l);
+                let d = (b - a).cross(tp[p] - a).abs() / a.distance(b);
+                C::PointLineDistance {
+                    point: pts[p],
+                    line: lines[l],
+                    value: d,
+                }
+            }
+            Pick::OnCircle if !on_circle_used => {
+                // Put a fresh point on the circle in the ground truth.
+                on_circle_used = true;
+                let t = radius.sin();
+                let q = Point2::new(tp[0].x + radius * t.cos(), tp[0].y + radius * t.sin());
+                let qp = s.add_point(Point2::new(q.x + 0.1, q.y - 0.1));
+                s.add_constraint(C::Distance {
+                    a: pts[0],
+                    b: qp,
+                    value: radius,
+                })
+                .unwrap();
+                C::PointOnCircle {
+                    point: qp,
+                    circle: circ,
+                }
+            }
+            _ => continue,
+        };
+        s.add_constraint(c).unwrap();
+    }
+    let report = s.solve();
+    prop_assert!(report.converged, "not converged: {:?}", report);
+    for (id, r) in s.constraint_residuals() {
+        prop_assert!(r <= 1e-9, "constraint {} residual {}", id, r);
+    }
+    // Over-constrained reports must only list consistent (redundant) constraints.
+    if let SketchStatus::OverConstrained { conflicting, .. } = &report.status {
+        prop_assert!(conflicting.is_empty(), "{:?}", report);
+    }
+    Ok(())
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    // 256 cases by default; override with the `PROPTEST_CASES` environment variable.
+    #![proptest_config(ProptestConfig::with_cases(
+        std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
+    ))]
 
     /// Constraints measured on a random ground truth are solvable; starting from a perturbed
     /// configuration, the solver must satisfy all of them within 1e-9.
@@ -52,71 +172,7 @@ proptest! {
         radius in 3.0f64..30.0,
     ) {
         prop_assume!(well_separated(&truth));
-        let n = truth.len();
-        let tp: Vec<Point2> = truth.iter().map(|&(x, y)| Point2::new(x, y)).collect();
-        let mut s = Sketch::new();
-        let pts: Vec<PointId> = (0..n)
-            .map(|i| s.add_point(Point2::new(tp[i].x + noise[i].0, tp[i].y + noise[i].1)))
-            .collect();
-        let lines: Vec<LineId> =
-            (0..n).map(|i| s.add_line(pts[i], pts[(i + 1) % n]).unwrap()).collect();
-        let tline = |i: usize| (tp[i], tp[(i + 1) % n]);
-        let center = s.add_point(Point2::new(tp[0].x + 0.1, tp[0].y - 0.1));
-        let circ: CircularId = s.add_circle(center, radius + 0.15).unwrap().into();
-        // Ground truth: circle centred on point 0 with the given radius.
-        s.add_constraint(C::Coincident { a: center, b: pts[0] }).unwrap();
-        s.add_constraint(C::Radius { circle: circ, value: radius }).unwrap();
-        s.add_constraint(C::Fixed { point: pts[0], at: tp[0] }).unwrap();
-        let mut on_circle_used = false;
-        for pk in picks {
-            let c = match pk {
-                Pick::Distance(a, b) if a % n != b % n => {
-                    let (a, b) = (a % n, b % n);
-                    C::Distance { a: pts[a], b: pts[b], value: tp[a].distance(tp[b]) }
-                }
-                Pick::HDist(a, b) => {
-                    let (a, b) = (a % n, b % n);
-                    C::HorizontalDistance { a: pts[a], b: pts[b], value: tp[b].x - tp[a].x }
-                }
-                Pick::VDist(a, b) => {
-                    let (a, b) = (a % n, b % n);
-                    C::VerticalDistance { a: pts[a], b: pts[b], value: tp[b].y - tp[a].y }
-                }
-                Pick::Angle(a, b) if a % n != b % n => {
-                    let (a, b) = (a % n, b % n);
-                    let (p1, q1) = tline(a);
-                    let (p2, q2) = tline(b);
-                    let value = (q1 - p1).angle_to(q2 - p2);
-                    C::Angle { a: lines[a], b: lines[b], value }
-                }
-                Pick::PointLine(p, l) if p % n != l % n && p % n != (l + 1) % n => {
-                    let (p, l) = (p % n, l % n);
-                    let (a, b) = tline(l);
-                    let d = (b - a).cross(tp[p] - a).abs() / a.distance(b);
-                    C::PointLineDistance { point: pts[p], line: lines[l], value: d }
-                }
-                Pick::OnCircle if !on_circle_used => {
-                    // Put a fresh point on the circle in the ground truth.
-                    on_circle_used = true;
-                    let t = radius.sin();
-                    let q = Point2::new(tp[0].x + radius * t.cos(), tp[0].y + radius * t.sin());
-                    let qp = s.add_point(Point2::new(q.x + 0.1, q.y - 0.1));
-                    s.add_constraint(C::Distance { a: pts[0], b: qp, value: radius }).unwrap();
-                    C::PointOnCircle { point: qp, circle: circ }
-                }
-                _ => continue,
-            };
-            s.add_constraint(c).unwrap();
-        }
-        let report = s.solve();
-        prop_assert!(report.converged, "not converged: {:?}", report);
-        for (id, r) in s.constraint_residuals() {
-            prop_assert!(r <= 1e-9, "constraint {} residual {}", id, r);
-        }
-        // Over-constrained reports must only list consistent (redundant) constraints.
-        if let SketchStatus::OverConstrained { conflicting, .. } = &report.status {
-            prop_assert!(conflicting.is_empty(), "{:?}", report);
-        }
+        check_random_sketch(&truth, &noise, &picks, radius)?;
     }
 
     /// The solver never panics on arbitrary (possibly inconsistent) dimension values.
@@ -282,4 +338,28 @@ fn timing_large_chain_sketch() {
          (without freedom analysis {best_nofree:.2} ms)"
     );
     assert!(best < 50.0, "solve took {best} ms");
+}
+
+/// Regression (proptest seed `8c1172bc…`): the angle between a nearly vertical line and
+/// another line determines the far end point only weakly; the solver used to stall and
+/// report a satisfiable system as conflicting.
+#[test]
+fn regression_weakly_determined_angle() {
+    let truth = [
+        (40.84061331194981, -46.330605474970895),
+        (40.825666386524944, 0.0),
+        (0.0, 0.0),
+        (45.806523175629515, -47.68280030836313),
+    ];
+    let mut noise = [(0.0, 0.0); 8];
+    noise[0] = (0.13553312642682264, 0.0);
+    noise[1] = (0.1353261723588548, 0.0);
+    noise[3] = (-0.14154227562585545, 0.0);
+    let picks = [
+        Pick::HDist(1, 4),
+        Pick::HDist(0, 3),
+        Pick::Distance(4, 3),
+        Pick::Angle(3, 4),
+    ];
+    check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
 }
