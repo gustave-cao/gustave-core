@@ -1,0 +1,1027 @@
+//! Constraint solver and diagnostics.
+//!
+//! # Algorithm
+//!
+//! 1. Every constraint is lowered into scalar equations `f_i(x) = 0` (see `equation.rs`).
+//! 2. Free parameters are grouped into connected components (union-find over the
+//!    parameters shared by equations); each component is solved independently.
+//! 3. Each component is solved by a damped Gauss–Newton iteration. The step is the
+//!    *least-norm* solution of the linearised system `J dx = -r`, obtained from an ordered,
+//!    rank-revealing Householder QR factorisation of `Jᵀ`. Least-norm steps keep
+//!    under-constrained geometry as close as possible to where it was. A backtracking line
+//!    search on `‖r‖²` is used; if it fails, a Levenberg–Marquardt step
+//!    `dx = -Jᵀ (J Jᵀ + λI)⁻¹ r` with increasing `λ` is tried.
+//! 4. After convergence the Jacobian is factorised once more to obtain the rank (hence the
+//!    remaining degrees of freedom), the dependent (redundant or conflicting) equations with
+//!    the equations they depend on, and an orthonormal basis of the null space of `J`, from
+//!    which the free directions of every entity are derived.
+//!
+//! Interactive dragging adds *soft* goal equations (dragged point = target) that are solved
+//! in the least-squares sense inside the null space of the hard constraints (prioritised
+//! least squares), followed by a final hard-only solve.
+
+use crate::entity::EntityKind;
+use crate::equation::{Dual, EqSource, Equation, MAX_LOCAL, Real};
+use crate::error::SketchError;
+use crate::ids::{ConstraintId, EntityId, ParamId, PointId};
+use crate::linalg::{Mat, OrderedQr, cholesky, cholesky_solve, sym_eigen, sym_pinv_solve};
+use crate::sketch::Sketch;
+use gustave_math::Point2;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Solver settings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SolverOptions {
+    /// Maximum number of Newton iterations per component.
+    pub max_iterations: usize,
+    /// Absolute residual tolerance (mm for lengths, sine of the angle error for angles).
+    pub tolerance: f64,
+    /// Relative threshold used to decide that an equation is linearly dependent.
+    pub rank_tolerance: f64,
+    /// Restore the initial values of a component that could not be solved.
+    pub rollback_on_failure: bool,
+    /// Compute per-entity freedom (costs one extra pass over the null space).
+    pub compute_freedom: bool,
+}
+
+impl Default for SolverOptions {
+    fn default() -> Self {
+        Self {
+            max_iterations: 100,
+            tolerance: 1e-10,
+            rank_tolerance: 1e-8,
+            rollback_on_failure: true,
+            compute_freedom: true,
+        }
+    }
+}
+
+/// Overall constraint status of a sketch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SketchStatus {
+    /// Every degree of freedom is determined and no constraint is superfluous.
+    FullyConstrained,
+    /// Some degrees of freedom remain.
+    UnderConstrained {
+        /// Number of remaining degrees of freedom.
+        dof: usize,
+    },
+    /// Some constraints are redundant (consistent but linearly dependent) or conflicting.
+    OverConstrained {
+        /// Constraints that are implied by others (removing them changes nothing).
+        redundant: Vec<ConstraintId>,
+        /// Constraints involved in a conflict (cannot all be satisfied together).
+        conflicting: Vec<ConstraintId>,
+    },
+}
+
+/// A linear dependency found among the constraint equations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dependency {
+    /// The constraint whose equation is implied by (or contradicts) the others.
+    pub constraint: ConstraintId,
+    /// The constraints it depends on (empty if it only involves fixed parameters).
+    pub depends_on: Vec<ConstraintId>,
+    /// `true` if the dependent equation is satisfied (redundant), `false` if conflicting.
+    pub consistent: bool,
+}
+
+/// Remaining freedom of an entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityFreedom {
+    /// The entity.
+    pub entity: EntityId,
+    /// Number of independent directions in which the entity can still move or deform
+    /// (0 = fully constrained). For a point this is 0, 1 or 2.
+    pub free_dof: usize,
+}
+
+/// Result of a solve, with diagnostics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SolveReport {
+    /// Overall status.
+    pub status: SketchStatus,
+    /// `true` if every constraint is satisfied within tolerance.
+    pub converged: bool,
+    /// Remaining degrees of freedom (number of free parameters minus Jacobian rank).
+    pub dof: usize,
+    /// Maximum number of Newton iterations used by any component.
+    pub iterations: usize,
+    /// Largest absolute residual at the end of the solve (before any rollback).
+    pub max_residual: f64,
+    /// Number of independent subsystems that were solved.
+    pub components: usize,
+    /// Linear dependencies between constraints.
+    pub dependencies: Vec<Dependency>,
+    /// Constraints left unsatisfied.
+    pub unsatisfied: Vec<ConstraintId>,
+    /// Remaining freedom per live entity (empty if disabled in the options).
+    pub entity_freedom: Vec<EntityFreedom>,
+}
+
+impl SolveReport {
+    /// Remaining freedom of an entity, if computed.
+    pub fn freedom(&self, entity: EntityId) -> Option<usize> {
+        self.entity_freedom
+            .iter()
+            .find(|f| f.entity == entity)
+            .map(|f| f.free_dof)
+    }
+
+    /// Returns `true` if the point has no remaining freedom (requires freedom computation).
+    pub fn is_point_fixed(&self, p: PointId) -> bool {
+        self.freedom(p.0) == Some(0)
+    }
+
+    /// Returns `true` if the sketch is fully constrained without redundancy.
+    pub fn is_fully_constrained(&self) -> bool {
+        self.status == SketchStatus::FullyConstrained
+    }
+}
+
+/// Union-find over parameter indices.
+struct Dsu(Vec<usize>);
+
+impl Dsu {
+    fn find(&mut self, mut i: usize) -> usize {
+        while self.0[i] != i {
+            self.0[i] = self.0[self.0[i]];
+            i = self.0[i];
+        }
+        i
+    }
+    fn union(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.find(a), self.find(b));
+        if a != b {
+            self.0[a] = b;
+        }
+    }
+}
+
+/// An independent subsystem.
+#[derive(Debug, Default)]
+struct Component {
+    /// Global parameter indices (unknowns), in local column order.
+    params: Vec<usize>,
+    /// Hard equation indices.
+    hard: Vec<usize>,
+    /// Soft (goal) equation indices.
+    soft: Vec<usize>,
+}
+
+const NO_COL: usize = usize::MAX;
+
+/// The equation system of a sketch, ready to be solved.
+struct System<'a> {
+    eqs: &'a [Equation],
+    /// Local column of each global parameter (or `NO_COL` if fixed / unused).
+    col: Vec<usize>,
+}
+
+impl System<'_> {
+    fn local_vals(&self, e: &Equation, x: &[f64]) -> [f64; MAX_LOCAL] {
+        let mut v = [0.0; MAX_LOCAL];
+        for (s, p) in e.params.iter().enumerate() {
+            v[s] = x[p.0 as usize];
+        }
+        v
+    }
+
+    fn residual(&self, i: usize, x: &[f64]) -> f64 {
+        let e = &self.eqs[i];
+        let v = self.local_vals(e, x);
+        e.kind.eval::<f64>(&v[..e.params.len()])
+    }
+
+    fn residuals(&self, eqs: &[usize], x: &[f64]) -> Vec<f64> {
+        eqs.iter().map(|&i| self.residual(i, x)).collect()
+    }
+
+    /// Transposed Jacobian (n unknowns × m equations) of the given equations.
+    fn jacobian_t(&self, eqs: &[usize], n: usize, x: &[f64]) -> Mat {
+        let mut jt = Mat::zeros(n, eqs.len());
+        for (k, &i) in eqs.iter().enumerate() {
+            let e = &self.eqs[i];
+            let mut d = [Dual::cst(0.0); MAX_LOCAL];
+            for (s, p) in e.params.iter().enumerate() {
+                let val = x[p.0 as usize];
+                d[s] = if self.col[p.0 as usize] != NO_COL {
+                    Dual::var(val, s)
+                } else {
+                    Dual::cst(val)
+                };
+            }
+            let r = e.kind.eval::<Dual>(&d[..e.params.len()]);
+            let colm = jt.col_mut(k);
+            for (s, p) in e.params.iter().enumerate() {
+                let c = self.col[p.0 as usize];
+                if c != NO_COL && r.d[s].is_finite() {
+                    colm[c] += r.d[s];
+                }
+            }
+        }
+        jt
+    }
+}
+
+fn max_abs(v: &[f64]) -> f64 {
+    v.iter().fold(0.0f64, |a, &x| a.max(x.abs()))
+}
+
+fn sq_norm(v: &[f64]) -> f64 {
+    v.iter().map(|x| x * x).sum()
+}
+
+/// Outcome of a component solve.
+struct CompOutcome {
+    iterations: usize,
+}
+
+struct Solver<'a> {
+    sys: System<'a>,
+    opts: SolverOptions,
+}
+
+impl Solver<'_> {
+    fn apply(&self, comp: &Component, x: &mut [f64], dx: &[f64], alpha: f64) {
+        for (c, &p) in comp.params.iter().enumerate() {
+            x[p] += alpha * dx[c];
+        }
+    }
+
+    fn scale(&self, comp: &Component, x: &[f64]) -> f64 {
+        1.0 + comp.params.iter().fold(0.0f64, |a, &p| a.max(x[p].abs()))
+    }
+
+    /// Effective satisfaction tolerance for a component at scale `s`.
+    fn tol(&self, s: f64) -> f64 {
+        self.opts.tolerance.max(1e-14 * s)
+    }
+
+    /// Levenberg–Marquardt fallback step `dx = -Jᵀ (J Jᵀ + λI)⁻¹ r`.
+    fn lm_step(jt: &Mat, r: &[f64], lambda: f64) -> Option<Vec<f64>> {
+        let m = jt.cols;
+        let mut a = Mat::zeros(m, m);
+        for i in 0..m {
+            for j in 0..=i {
+                let d: f64 = jt.col(i).iter().zip(jt.col(j)).map(|(a, b)| a * b).sum();
+                a.data[j * m + i] = d;
+                a.data[i * m + j] = d;
+            }
+            a.data[i * m + i] += lambda;
+        }
+        if !cholesky(&mut a) {
+            return None;
+        }
+        let mut y = r.to_vec();
+        cholesky_solve(&a, &mut y);
+        let mut dx = vec![0.0; jt.rows];
+        for (j, yj) in y.iter().enumerate() {
+            for (d, g) in dx.iter_mut().zip(jt.col(j)) {
+                *d -= g * yj;
+            }
+        }
+        Some(dx)
+    }
+
+    /// Hard-only damped Gauss–Newton with least-norm steps.
+    fn solve_hard(&self, comp: &Component, x: &mut [f64]) -> CompOutcome {
+        let n = comp.params.len();
+        let mut iterations = 0;
+        if comp.hard.is_empty() {
+            return CompOutcome { iterations };
+        }
+        let mut trial = x.to_vec();
+        for _ in 0..self.opts.max_iterations {
+            let r = self.sys.residuals(&comp.hard, x);
+            let scale = self.scale(comp, x);
+            let tol = self.tol(scale);
+            let conv = (1e-3 * self.opts.tolerance).max(64.0 * f64::EPSILON * scale);
+            let rmax = max_abs(&r);
+            if rmax <= conv || !rmax.is_finite() {
+                break;
+            }
+            iterations += 1;
+            let jt = self.sys.jacobian_t(&comp.hard, n, x);
+            let qr = OrderedQr::new(jt.clone(), self.opts.rank_tolerance);
+            let (dx, _) = qr.min_norm_step(&r);
+            let phi0 = sq_norm(&r);
+            let mut accepted = false;
+            if dx.iter().all(|d| d.is_finite()) {
+                let mut alpha = 1.0;
+                for _ in 0..12 {
+                    trial.copy_from_slice(x);
+                    self.apply(comp, &mut trial, &dx, alpha);
+                    let phi = sq_norm(&self.sys.residuals(&comp.hard, &trial));
+                    if phi.is_finite() && phi < phi0 * (1.0 - 1e-4 * alpha) {
+                        accepted = true;
+                        break;
+                    }
+                    alpha *= 0.5;
+                }
+            }
+            if !accepted && rmax > tol {
+                // Levenberg–Marquardt fallback with increasing damping.
+                let mut lambda =
+                    1e-6 * (1.0 + (0..jt.cols).map(|j| sq_norm(jt.col(j))).sum::<f64>());
+                for _ in 0..12 {
+                    if let Some(dx) = Self::lm_step(&jt, &r, lambda) {
+                        trial.copy_from_slice(x);
+                        self.apply(comp, &mut trial, &dx, 1.0);
+                        let phi = sq_norm(&self.sys.residuals(&comp.hard, &trial));
+                        if phi.is_finite() && phi < phi0 * (1.0 - 1e-6) {
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    lambda *= 10.0;
+                }
+            }
+            if !accepted {
+                break;
+            }
+            x.copy_from_slice(&trial);
+        }
+        CompOutcome { iterations }
+    }
+
+    /// Prioritised least-squares iterations: hard equations exactly (linearised), soft
+    /// goals in the least-squares sense within the null space of the hard ones.
+    fn solve_soft(&self, comp: &Component, x: &mut [f64]) -> usize {
+        let n = comp.params.len();
+        let s = comp.soft.len();
+        let mut trial = x.to_vec();
+        let mut iterations = 0;
+        self.solve_hard(comp, x);
+        for _ in 0..self.opts.max_iterations {
+            iterations += 1;
+            let scale = self.scale(comp, x);
+            let rh = self.sys.residuals(&comp.hard, x);
+            let g = self.sys.residuals(&comp.soft, x);
+            let jt = self.sys.jacobian_t(&comp.hard, n, x);
+            let qr = OrderedQr::new(jt, self.opts.rank_tolerance);
+            let k = qr.rank();
+            let (mut dx, z) = qr.min_norm_step(&rh);
+            // B = Qᵀ J_softᵀ, split into B1 (rows < k) and B2 (rows >= k).
+            let gt = self.sys.jacobian_t(&comp.soft, n, x);
+            let mut b = Vec::with_capacity(s);
+            for j in 0..s {
+                let mut col = gt.col(j).to_vec();
+                qr.apply_qt(&mut col);
+                b.push(col);
+            }
+            let mut rhs = vec![0.0; s];
+            for j in 0..s {
+                let b1z: f64 = b[j][..k].iter().zip(&z).map(|(a, c)| a * c).sum();
+                rhs[j] = -(g[j] + b1z);
+            }
+            let mut m = vec![0.0; s * s];
+            for i in 0..s {
+                for j in 0..s {
+                    m[i * s + j] = b[i][k..].iter().zip(&b[j][k..]).map(|(a, c)| a * c).sum();
+                }
+            }
+            let y = sym_pinv_solve(&m, s, &rhs, 1e-10);
+            let mut w = vec![0.0; n];
+            for (j, yj) in y.iter().enumerate() {
+                for (wi, bi) in w[k..].iter_mut().zip(&b[j][k..]) {
+                    *wi += bi * yj;
+                }
+            }
+            qr.apply_q(&mut w);
+            for (d, wi) in dx.iter_mut().zip(&w) {
+                *d += wi;
+            }
+            if !dx.iter().all(|d| d.is_finite()) {
+                break;
+            }
+            // Take the (scaled) prioritised step, then project back onto the constraint
+            // manifold with a least-norm hard solve; accept if the goal distance decreases.
+            let g0 = sq_norm(&g);
+            let mut alpha = 1.0;
+            // Best projected trial so far: (goal value, parameters).
+            let mut best: Option<(f64, Vec<f64>)> = None;
+            for _ in 0..12 {
+                trial.copy_from_slice(x);
+                self.apply(comp, &mut trial, &dx, alpha);
+                self.solve_hard(comp, &mut trial);
+                let h = max_abs(&self.sys.residuals(&comp.hard, &trial));
+                let gt = sq_norm(&self.sys.residuals(&comp.soft, &trial));
+                let ok = h.is_finite() && h <= self.tol(scale) && gt < g0 * (1.0 - 1e-12);
+                match &best {
+                    // The constraint curvature can make long steps overshoot: keep halving
+                    // while the goal keeps improving, stop once it gets worse again.
+                    Some((bg, _)) if !ok || gt >= *bg => break,
+                    _ if ok => best = Some((gt, trial.clone())),
+                    _ => {}
+                }
+                alpha *= 0.5;
+            }
+            let Some((_, best)) = best else { break };
+            trial.copy_from_slice(&best);
+            let step: f64 = comp
+                .params
+                .iter()
+                .map(|&p| (trial[p] - x[p]).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            x.copy_from_slice(&trial);
+            if step <= 1e-12 * scale {
+                break;
+            }
+        }
+        iterations
+    }
+}
+
+/// Per-component diagnostic data.
+struct CompDiag {
+    /// Null-space coordinates of each local unknown (`(Qᵀ e_j)[rank..]`).
+    null_rows: Vec<Vec<f64>>,
+}
+
+impl Sketch {
+    /// Global indices of the parameters owned by live entities.
+    fn live_params(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (_, e) in self.entities() {
+            match e.kind {
+                EntityKind::Point { x, y } => out.extend([x.0 as usize, y.0 as usize]),
+                EntityKind::Circle { radius, .. } => out.push(radius.0 as usize),
+                _ => {}
+            }
+        }
+        out.retain(|&p| p < self.params.len());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Solves the sketch with default options, updating parameter values in place.
+    pub fn solve(&mut self) -> SolveReport {
+        self.solve_with(&SolverOptions::default())
+    }
+
+    /// Solves the sketch with the given options, updating parameter values in place.
+    pub fn solve_with(&mut self, opts: &SolverOptions) -> SolveReport {
+        let eqs = self.equations();
+        self.run(&eqs, 0, opts, false)
+    }
+
+    /// Computes diagnostics at the current parameter values without moving anything.
+    pub fn analyze(&self) -> SolveReport {
+        let mut copy = self.clone();
+        let opts = SolverOptions {
+            max_iterations: 0,
+            ..SolverOptions::default()
+        };
+        let eqs = copy.equations();
+        copy.run(&eqs, 0, &opts, false)
+    }
+
+    /// Moves `point` as close as possible to `target` while keeping every constraint
+    /// satisfied (the target is a soft, least-squares goal), then solves.
+    ///
+    /// Other geometry moves as little as possible.
+    pub fn solve_with_drag(
+        &mut self,
+        point: PointId,
+        target: Point2,
+    ) -> Result<SolveReport, SketchError> {
+        self.solve_with_drag_opts(point, target, &SolverOptions::default())
+    }
+
+    /// [`Sketch::solve_with_drag`] with explicit options.
+    pub fn solve_with_drag_opts(
+        &mut self,
+        point: PointId,
+        target: Point2,
+        opts: &SolverOptions,
+    ) -> Result<SolveReport, SketchError> {
+        let (px, py) = self.point_params(point)?;
+        if !(target.x.is_finite() && target.y.is_finite()) {
+            return Err(SketchError::NonFinite);
+        }
+        let mut eqs = self.equations();
+        for (p, t) in [(px, target.x), (py, target.y)] {
+            let mut sb = crate::equation::SlotBuilder::default();
+            let a = sb.slot(p);
+            eqs.push(Equation {
+                source: EqSource::Drag,
+                params: sb.params,
+                kind: crate::equation::EqKind::Value { a, k: 1.0, c: t },
+            });
+        }
+        let soft_opts = SolverOptions {
+            rollback_on_failure: false,
+            ..*opts
+        };
+        // Phase 1: prioritised drag iterations; phase 2: plain solve with diagnostics.
+        let before = self.params.clone();
+        self.run(&eqs, 2, &soft_opts, true);
+        let report = self.run(&eqs[..eqs.len() - 2], 0, opts, false);
+        if !report.converged && opts.rollback_on_failure {
+            self.params = before;
+        }
+        Ok(report)
+    }
+
+    /// Maximum absolute residual of each live constraint at the current values.
+    pub fn constraint_residuals(&self) -> Vec<(ConstraintId, f64)> {
+        let eqs = self.equations();
+        let sys = System {
+            eqs: &eqs,
+            col: vec![NO_COL; self.params.len()],
+        };
+        let mut out: Vec<(ConstraintId, f64)> = Vec::new();
+        for (i, e) in eqs.iter().enumerate() {
+            if let EqSource::Constraint(c) = e.source {
+                let r = sys.residual(i, &self.params).abs();
+                match out.last_mut() {
+                    Some((last, v)) if *last == c => *v = v.max(r),
+                    _ => out.push((c, r)),
+                }
+            }
+        }
+        out
+    }
+
+    /// Core driver. `soft_count` trailing equations of `eqs` are soft goals; when
+    /// `soft_only` is set, only the prioritised iterations are run (no diagnostics).
+    fn run(
+        &mut self,
+        eqs: &[Equation],
+        soft_count: usize,
+        opts: &SolverOptions,
+        soft_only: bool,
+    ) -> SolveReport {
+        let np = self.params.len();
+        let hard_n = eqs.len() - soft_count;
+        let free = |p: usize| p < np && !self.fixed.get(p).copied().unwrap_or(false);
+
+        // Components by union-find over free parameters.
+        let mut dsu = Dsu((0..np).collect());
+        let mut used = vec![false; np];
+        for e in &eqs[..hard_n] {
+            let mut first = None;
+            for p in &e.params {
+                let p = p.0 as usize;
+                if free(p) {
+                    used[p] = true;
+                    match first {
+                        None => first = Some(p),
+                        Some(f) => dsu.union(f, p),
+                    }
+                }
+            }
+        }
+        let mut comp_of_root = vec![NO_COL; np];
+        let mut comps: Vec<Component> = Vec::new();
+        let mut col = vec![NO_COL; np];
+        let mut comp_of_param = vec![NO_COL; np];
+        // Soft equations may introduce otherwise unused (isolated) free parameters.
+        for e in &eqs[hard_n..] {
+            for p in &e.params {
+                if free(p.0 as usize) {
+                    used[p.0 as usize] = true;
+                }
+            }
+        }
+        // Number unknowns in order of first appearance in the equations: this keeps the
+        // Jacobian close to banded for sketches built incrementally (see `OrderedQr`).
+        let order = eqs
+            .iter()
+            .flat_map(|e| e.params.iter().map(|p| p.0 as usize))
+            .chain(0..np)
+            .collect::<Vec<_>>();
+        for p in order {
+            if p < np && used[p] && col[p] == NO_COL {
+                let r = dsu.find(p);
+                if comp_of_root[r] == NO_COL {
+                    comp_of_root[r] = comps.len();
+                    comps.push(Component::default());
+                }
+                let c = comp_of_root[r];
+                col[p] = comps[c].params.len();
+                comp_of_param[p] = c;
+                comps[c].params.push(p);
+            }
+        }
+        let mut constant_eqs = Vec::new();
+        for (i, e) in eqs.iter().enumerate() {
+            let c = e
+                .params
+                .iter()
+                .map(|p| p.0 as usize)
+                .find(|&p| free(p))
+                .map(|p| comp_of_param[p]);
+            match (c, i < hard_n) {
+                (Some(c), true) => comps[c].hard.push(i),
+                (Some(c), false) => comps[c].soft.push(i),
+                (None, true) => constant_eqs.push(i),
+                (None, false) => {}
+            }
+        }
+
+        let solver = Solver {
+            sys: System { eqs, col },
+            opts: *opts,
+        };
+        let mut x = self.params.clone();
+        let mut iterations = 0;
+
+        if soft_only {
+            for comp in comps.iter().filter(|c| !c.soft.is_empty()) {
+                iterations = iterations.max(solver.solve_soft(comp, &mut x));
+            }
+            self.params = x;
+            return empty_report(iterations);
+        }
+
+        let mut dependencies = Vec::new();
+        let mut unsatisfied = BTreeSet::new();
+        let mut max_residual = 0.0f64;
+        let mut dof = 0usize;
+        let mut diags: Vec<CompDiag> = Vec::with_capacity(comps.len());
+        let source_id = |i: usize| match eqs[i].source {
+            EqSource::Constraint(c) => Some(c),
+            _ => None,
+        };
+
+        for comp in &comps {
+            let initial: Vec<f64> = comp.params.iter().map(|&p| x[p]).collect();
+            let out = solver.solve_hard(comp, &mut x);
+            iterations = iterations.max(out.iterations);
+            let n = comp.params.len();
+            let scale = solver.scale(comp, &x);
+            let tol = solver.tol(scale);
+            let r = solver.sys.residuals(&comp.hard, &x);
+            let mut failed = false;
+            for (k, &ri) in r.iter().enumerate() {
+                max_residual = max_residual.max(ri.abs());
+                if ri.abs() > tol || ri.is_nan() {
+                    failed = true;
+                    if let Some(c) = source_id(comp.hard[k]) {
+                        unsatisfied.insert(c);
+                    }
+                }
+            }
+            // Diagnostics on the final Jacobian.
+            let jt = solver.sys.jacobian_t(&comp.hard, n, &x);
+            let qr = OrderedQr::new(jt, opts.rank_tolerance);
+            let rank = qr.rank();
+            dof += n - rank;
+            for &(j, k) in &qr.dependent {
+                let Some(c) = source_id(comp.hard[j]) else {
+                    continue;
+                };
+                let coeffs = qr.dependency(j, k);
+                let norm_j = qr.col_norm[j].max(f64::MIN_POSITIVE);
+                let mut on = BTreeSet::new();
+                for (l, y) in coeffs.iter().enumerate() {
+                    let s = qr.selected[l];
+                    if (y * qr.col_norm[s]).abs() > 1e-6 * norm_j {
+                        if let Some(d) = source_id(comp.hard[s]) {
+                            if d != c {
+                                on.insert(d);
+                            }
+                        }
+                    }
+                }
+                let consistent = r[j].abs() <= tol;
+                push_dependency(&mut dependencies, c, on, consistent);
+            }
+            if failed && opts.rollback_on_failure {
+                for (&p, v) in comp.params.iter().zip(initial) {
+                    x[p] = v;
+                }
+            }
+            let mut null_rows = Vec::new();
+            if opts.compute_freedom {
+                null_rows.reserve(n);
+                let mut e = vec![0.0; n];
+                for j in 0..n {
+                    e.iter_mut().for_each(|v| *v = 0.0);
+                    e[j] = 1.0;
+                    qr.apply_qt(&mut e);
+                    null_rows.push(e[rank..].to_vec());
+                }
+            }
+            debug_assert_eq!(qr.n(), n);
+            diags.push(CompDiag { null_rows });
+        }
+
+        // Equations without any free parameter.
+        let tol0 = opts.tolerance.max(1e-14 * (1.0 + max_abs(&x)));
+        for &i in &constant_eqs {
+            let r = solver.sys.residual(i, &x);
+            max_residual = max_residual.max(r.abs());
+            if let Some(c) = source_id(i) {
+                let consistent = r.abs() <= tol0;
+                if !consistent {
+                    unsatisfied.insert(c);
+                }
+                push_dependency(&mut dependencies, c, BTreeSet::new(), consistent);
+            }
+        }
+
+        // Free parameters of live entities not involved in any equation.
+        let live = self.live_params();
+        let isolated: Vec<usize> = live
+            .iter()
+            .copied()
+            .filter(|&p| free(p) && solver.sys.col[p] == NO_COL)
+            .collect();
+        dof += isolated.len();
+
+        // Entity freedom.
+        let mut entity_freedom = Vec::new();
+        if opts.compute_freedom {
+            for (id, _) in self.entities() {
+                let params: Vec<usize> = match self.entity_params(id) {
+                    Ok(ps) => ps
+                        .iter()
+                        .map(|p: &ParamId| p.0 as usize)
+                        .filter(|&p| p < np)
+                        .collect(),
+                    Err(_) => continue,
+                };
+                let mut ps = params;
+                ps.sort_unstable();
+                ps.dedup();
+                ps.retain(|&p| free(p));
+                let free_dof = entity_rank(&ps, &solver.sys.col, &comp_of_param, &comps, &diags);
+                entity_freedom.push(EntityFreedom {
+                    entity: id,
+                    free_dof,
+                });
+            }
+        }
+
+        self.params = x;
+
+        let redundant: Vec<ConstraintId> = dependencies
+            .iter()
+            .filter(|d| d.consistent)
+            .map(|d| d.constraint)
+            .collect();
+        let mut conflicting: BTreeSet<ConstraintId> = unsatisfied.clone();
+        for d in dependencies.iter().filter(|d| !d.consistent) {
+            conflicting.insert(d.constraint);
+            conflicting.extend(d.depends_on.iter().copied());
+        }
+        let redundant: Vec<ConstraintId> = redundant
+            .into_iter()
+            .filter(|c| !conflicting.contains(c))
+            .collect();
+        let status = if !redundant.is_empty() || !conflicting.is_empty() {
+            SketchStatus::OverConstrained {
+                redundant,
+                conflicting: conflicting.into_iter().collect(),
+            }
+        } else if dof > 0 {
+            SketchStatus::UnderConstrained { dof }
+        } else {
+            SketchStatus::FullyConstrained
+        };
+        SolveReport {
+            status,
+            converged: unsatisfied.is_empty() && max_residual.is_finite(),
+            dof,
+            iterations,
+            max_residual,
+            components: comps.len(),
+            dependencies,
+            unsatisfied: unsatisfied.into_iter().collect(),
+            entity_freedom,
+        }
+    }
+}
+
+fn push_dependency(
+    deps: &mut Vec<Dependency>,
+    constraint: ConstraintId,
+    on: BTreeSet<ConstraintId>,
+    consistent: bool,
+) {
+    // Several equations of one constraint may be dependent: merge them.
+    if let Some(d) = deps.iter_mut().find(|d| d.constraint == constraint) {
+        d.consistent &= consistent;
+        let mut all: BTreeSet<ConstraintId> = d.depends_on.iter().copied().collect();
+        all.extend(on);
+        d.depends_on = all.into_iter().collect();
+    } else {
+        deps.push(Dependency {
+            constraint,
+            depends_on: on.into_iter().collect(),
+            consistent,
+        });
+    }
+}
+
+/// Number of independent free directions spanned by a set of free parameters.
+fn entity_rank(
+    params: &[usize],
+    col: &[usize],
+    comp_of_param: &[usize],
+    comps: &[Component],
+    diags: &[CompDiag],
+) -> usize {
+    let n = params.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut g = vec![0.0; n * n];
+    for a in 0..n {
+        for b in 0..n {
+            let (pa, pb) = (params[a], params[b]);
+            g[a * n + b] = match (col[pa], col[pb]) {
+                (NO_COL, NO_COL) => f64::from(u8::from(pa == pb)),
+                (NO_COL, _) | (_, NO_COL) => 0.0,
+                (ca, cb) => {
+                    let (ka, kb) = (comp_of_param[pa], comp_of_param[pb]);
+                    if ka != kb || comps.get(ka).is_none() {
+                        0.0
+                    } else {
+                        let d = &diags[ka];
+                        match (d.null_rows.get(ca), d.null_rows.get(cb)) {
+                            (Some(u), Some(v)) => u.iter().zip(v).map(|(x, y)| x * y).sum(),
+                            _ => 0.0,
+                        }
+                    }
+                }
+            };
+        }
+    }
+    let (w, _) = sym_eigen(&g, n);
+    w.iter().filter(|&&l| l > 1e-8).count()
+}
+
+fn empty_report(iterations: usize) -> SolveReport {
+    SolveReport {
+        status: SketchStatus::FullyConstrained,
+        converged: true,
+        dof: 0,
+        iterations,
+        max_residual: 0.0,
+        components: 0,
+        dependencies: Vec::new(),
+        unsatisfied: Vec::new(),
+        entity_freedom: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// Checks the exact (dual-number) Jacobian of every equation kind against central
+    /// finite differences on random configurations.
+    #[test]
+    fn analytic_jacobian_matches_finite_differences() {
+        use crate::constraint::Constraint as C;
+        use crate::ids::CircularId;
+        let mut s = Sketch::new();
+        let mut seed = 0x1234_5678_u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 10_000) as f64 / 1000.0 - 5.0
+        };
+        let mut pts = Vec::new();
+        for _ in 0..12 {
+            pts.push(s.add_point(Point2::new(rnd(), rnd())));
+        }
+        let l1 = s.add_line(pts[0], pts[1]).unwrap();
+        let l2 = s.add_line(pts[2], pts[3]).unwrap();
+        let c1 = s.add_circle(pts[4], 2.5).unwrap();
+        let a1 = s.add_arc(pts[5], pts[6], pts[7]).unwrap();
+        let c2 = s.add_circle(pts[8], 1.5).unwrap();
+        let a2 = s.add_arc(pts[9], pts[10], pts[11]).unwrap();
+        let (cc1, ca1, cc2, ca2): (CircularId, CircularId, CircularId, CircularId) =
+            (c1.into(), a1.into(), c2.into(), a2.into());
+        let cs = vec![
+            C::Coincident {
+                a: pts[0],
+                b: pts[2],
+            },
+            C::PointOnLine {
+                point: pts[4],
+                line: l1,
+            },
+            C::PointOnCircle {
+                point: pts[0],
+                circle: ca1,
+            },
+            C::PointOnCircle {
+                point: pts[1],
+                circle: cc1,
+            },
+            C::Horizontal { line: l1 },
+            C::Vertical { line: l2 },
+            C::Parallel { a: l1, b: l2 },
+            C::Perpendicular { a: l1, b: l2 },
+            C::TangentLineCircle {
+                line: l2,
+                circle: cc1,
+            },
+            C::TangentLineCircle {
+                line: l1,
+                circle: ca2,
+            },
+            C::TangentCircles {
+                a: cc1,
+                b: ca1,
+                internal: false,
+            },
+            C::TangentCircles {
+                a: ca2,
+                b: cc2,
+                internal: true,
+            },
+            C::EqualLength { a: l1, b: l2 },
+            C::EqualRadius { a: ca1, b: cc2 },
+            C::Symmetric {
+                a: pts[3],
+                b: pts[8],
+                axis: l1,
+            },
+            C::Midpoint {
+                point: pts[9],
+                line: l2,
+            },
+            C::Distance {
+                a: pts[1],
+                b: pts[5],
+                value: 2.0,
+            },
+            C::PointLineDistance {
+                point: pts[6],
+                line: l2,
+                value: 1.0,
+            },
+            C::HorizontalDistance {
+                a: pts[0],
+                b: pts[7],
+                value: 1.0,
+            },
+            C::VerticalDistance {
+                a: pts[0],
+                b: pts[7],
+                value: 1.0,
+            },
+            C::Angle {
+                a: l1,
+                b: l2,
+                value: 0.7,
+            },
+            C::Radius {
+                circle: ca1,
+                value: 1.0,
+            },
+            C::Diameter {
+                circle: cc2,
+                value: 1.0,
+            },
+            C::Fixed {
+                point: pts[10],
+                at: Point2::new(1.0, 2.0),
+            },
+        ];
+        for c in cs {
+            s.add_constraint(c).unwrap();
+        }
+        let eqs = s.equations();
+        let np = s.params.len();
+        let sys = System {
+            eqs: &eqs,
+            col: (0..np).collect(),
+        };
+        let all: Vec<usize> = (0..eqs.len()).collect();
+        let x = s.params.clone();
+        let jt = sys.jacobian_t(&all, np, &x);
+        let h = 1e-6;
+        let mut worst = 0.0f64;
+        for p in 0..np {
+            let mut xp = x.clone();
+            let mut xm = x.clone();
+            xp[p] += h;
+            xm[p] -= h;
+            for (k, &i) in all.iter().enumerate() {
+                let fd = (sys.residual(i, &xp) - sys.residual(i, &xm)) / (2.0 * h);
+                let an = jt.col(k)[p];
+                let err = (fd - an).abs() / (1.0 + an.abs());
+                worst = worst.max(err);
+                assert!(
+                    err < 1e-6,
+                    "eq {i} ({:?}) param {p}: fd {fd} vs analytic {an}",
+                    eqs[i].kind
+                );
+            }
+        }
+        assert!(worst < 1e-6);
+    }
+}

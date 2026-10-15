@@ -223,3 +223,106 @@ fn mcp_server_over_stdio() {
     // The write was persisted to the document.
     assert_eq!(ok(&["eval", "d * 2", "-d", p(&doc)]).trim(), "24 mm");
 }
+
+#[test]
+fn git_merge_driver_on_project_folder() {
+    let have_git = Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !have_git {
+        eprintln!("git not available, skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tmp");
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "t@example.com"]);
+    git(&["config", "user.name", "t"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&[
+        "config",
+        "merge.gustave.driver",
+        &format!("{} merge %O %A %B -o %A", env!("CARGO_BIN_EXE_gustave")),
+    ]);
+    let doc = repo.join("part.gustaveproj");
+    ok(&["new", p(&doc)]);
+    ok(&[
+        "run",
+        "core.parameter.set",
+        "-d",
+        p(&doc),
+        "-p",
+        r#"{"name":"width","value":"80 mm"}"#,
+    ]);
+    ok(&[
+        "run",
+        "core.parameter.set",
+        "-d",
+        p(&doc),
+        "-p",
+        r#"{"name":"height","value":"20 mm"}"#,
+    ]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "base"]);
+
+    git(&["checkout", "-qb", "feature"]);
+    ok(&[
+        "run",
+        "core.parameter.set",
+        "-d",
+        p(&doc),
+        "-p",
+        r#"{"name":"width","value":"100 mm"}"#,
+    ]);
+    ok(&[
+        "run",
+        "core.parameter.set",
+        "-d",
+        p(&doc),
+        "-p",
+        r#"{"name":"depth","value":"5 mm"}"#,
+    ]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "feature"]);
+
+    git(&["checkout", "-q", "main"]);
+    ok(&[
+        "run",
+        "core.parameter.set",
+        "-d",
+        p(&doc),
+        "-p",
+        r#"{"name":"height","value":"30 mm"}"#,
+    ]);
+    ok(&[
+        "run",
+        "core.parameter.set",
+        "-d",
+        p(&doc),
+        "-p",
+        r#"{"name":"margin","value":"2 mm"}"#,
+    ]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "main"]);
+
+    git(&["merge", "-q", "--no-edit", "feature"]);
+    assert_eq!(
+        ok(&["eval", "width + height + depth + margin", "-d", p(&doc)]).trim(),
+        "137 mm"
+    );
+    ok(&["check", "-d", p(&doc)]);
+}

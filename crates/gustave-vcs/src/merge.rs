@@ -129,7 +129,8 @@ fn pick<T: PartialEq + Clone>(base: &T, ours: &T, theirs: &T) -> Result<T, ()> {
     }
 }
 
-fn merge_object(
+/// Three-way merge of a single object (same id on all sides).
+pub fn merge_object(
     base: &Object,
     ours: &Object,
     theirs: &Object,
@@ -302,10 +303,106 @@ pub fn merge3(base: &Document, ours: &Document, theirs: &Document) -> MergeOutco
     }
 }
 
+/// Merges three versions of an `objects/<id>.toml` file (Git merge driver for project
+/// folders). Returns the merged text and conflicts.
+pub fn merge_object_toml(
+    base: &str,
+    ours: &str,
+    theirs: &str,
+) -> Result<(String, Vec<Conflict>), crate::ProjectError> {
+    use crate::project::{object_from_toml, object_to_toml};
+    let (b, o, t) = (
+        object_from_toml(base, "base")?,
+        object_from_toml(ours, "ours")?,
+        object_from_toml(theirs, "theirs")?,
+    );
+    let mut conflicts = Vec::new();
+    let merged = merge_object(&b, &o, &t, &mut conflicts);
+    Ok((object_to_toml(&merged), conflicts))
+}
+
+/// Merges three versions of `project.toml`: metadata three-way, object order = ours plus
+/// objects added by them, minus objects removed by them.
+pub fn merge_project_toml(
+    base: &str,
+    ours: &str,
+    theirs: &str,
+) -> Result<(String, Vec<Conflict>), crate::ProjectError> {
+    use crate::project::project_from_toml;
+    let (bm, bo) = project_from_toml(base)?;
+    let (om, oo) = project_from_toml(ours)?;
+    let (tm, to) = project_from_toml(theirs)?;
+    let mut conflicts = Vec::new();
+    let mut meta = om.clone();
+    for (field, b, o, t) in [
+        ("title", &bm.title, &om.title, &tm.title),
+        ("length_unit", &bm.length_unit, &om.length_unit, &tm.length_unit),
+        ("angle_unit", &bm.angle_unit, &om.angle_unit, &tm.angle_unit),
+    ] {
+        let v = pick(b, o, t).unwrap_or_else(|()| {
+            conflicts.push(Conflict::Metadata { field: field.into() });
+            o.clone()
+        });
+        match field {
+            "title" => meta.title = v,
+            "length_unit" => meta.length_unit = v,
+            _ => meta.angle_unit = v,
+        }
+    }
+    let removed_by_them: HashSet<_> = bo.iter().filter(|id| !to.contains(id)).collect();
+    let mut order: Vec<ObjectId> =
+        oo.iter().filter(|id| !removed_by_them.contains(id)).copied().collect();
+    order.extend(to.iter().filter(|id| !oo.contains(id) && !bo.contains(id)).copied());
+    // Render with placeholder objects: names are comments only, so use ids.
+    let objects: Vec<Object> = order
+        .iter()
+        .map(|id| {
+            let mut o = Object::new("core.placeholder", format!("o{}", id.0.simple()));
+            o.id = *id;
+            o
+        })
+        .collect();
+    let doc = Document::from_parts(meta, objects).map_err(crate::ProjectError::Doc)?;
+    let text = crate::project::project_to_toml(&doc)
+        .lines()
+        .map(|l| match l.split_once(", #") {
+            Some((head, _)) if l.trim_start().starts_with('"') => format!("{head},"),
+            _ => l.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    Ok((text, conflicts))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gustave_document::DocError;
+
+    #[test]
+    fn object_and_project_file_merges() {
+        let (base, a, _) = base();
+        let mut ours = base.clone();
+        ours.transact("o", "t", |tx| tx.set(a, "value", Some(Value::Expr("10 mm".into()))))
+            .expect("ours");
+        let mut theirs = base.clone();
+        theirs
+            .transact("t", "t", |tx| tx.set(a, "note", Some(Value::Text("z".into()))))
+            .expect("theirs");
+        let f = |d: &Document| crate::project::object_to_toml(d.get(a).expect("a"));
+        let (text, c) = merge_object_toml(&f(&base), &f(&ours), &f(&theirs)).expect("merge");
+        assert!(c.is_empty());
+        assert!(text.contains("10 mm") && text.contains("\"z\""), "{text}");
+
+        let mut theirs2 = base.clone();
+        theirs2.transact("t", "t", |tx| tx.add(Object::new("core.parameter", "new"))).expect("add");
+        let p = crate::project::project_to_toml;
+        let (text, c) = merge_project_toml(&p(&base), &p(&ours), &p(&theirs2)).expect("merge");
+        assert!(c.is_empty());
+        let (_, order) = crate::project::project_from_toml(&text).expect("parse");
+        assert_eq!(order.len(), 3);
+    }
 
     fn base() -> (Document, ObjectId, ObjectId) {
         let mut d = Document::new("doc");

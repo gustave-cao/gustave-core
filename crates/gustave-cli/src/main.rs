@@ -168,6 +168,26 @@ fn is_project(path: &Path) -> bool {
     path.is_dir() || path.extension().is_some_and(|e| e == "gustaveproj")
 }
 
+/// Git hands merge drivers temporary files without extension: detect TOML files (objects or
+/// `project.toml` of a `.gustaveproj`) by content rather than by name.
+fn is_toml_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    if bytes.starts_with(b"SQLite format 3\0") {
+        return false;
+    }
+    std::str::from_utf8(&bytes).is_ok_and(|t| {
+        t.lines().any(|l| {
+            let l = l.trim();
+            l.starts_with("id = ") || l == "[document]"
+        })
+    })
+}
+
 fn load(path: &Path) -> Result<Document> {
     if is_project(path) {
         Ok(gustave_vcs::read_project(path)
@@ -381,6 +401,29 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 for e in &entries {
                     println!("{e}");
                 }
+            }
+        }
+        Command::Merge {
+            base,
+            ours,
+            theirs,
+            output,
+        } if is_toml_file(&ours) => {
+            // Git merge driver on a file of a .gustaveproj folder.
+            let read =
+                |p: &Path| std::fs::read_to_string(p).with_context(|| p.display().to_string());
+            let (b, o, t) = (read(&base)?, read(&ours)?, read(&theirs)?);
+            let (text, conflicts) = if o.contains("[document]") {
+                gustave_vcs::merge_project_toml(&b, &o, &t)?
+            } else {
+                gustave_vcs::merge_object_toml(&b, &o, &t)?
+            };
+            std::fs::write(output.unwrap_or(ours), text)?;
+            for c in &conflicts {
+                eprintln!("conflict: {c}");
+            }
+            if !conflicts.is_empty() {
+                return Ok(ExitCode::from(1));
             }
         }
         Command::Merge {
