@@ -99,6 +99,9 @@ impl Value {
                         Value::Quantity(text()?.parse::<Quantity>().map_err(|e| e.to_string())?)
                     }
                     "expr" => Value::Expr(text()?.to_string()),
+                    // Explicit text (useful when a string would otherwise be interpreted,
+                    // e.g. a designation starting with `=`). Serialized back as a plain string.
+                    "text" => Value::Text(text()?.to_string()),
                     "ref" => Value::Ref(text()?.parse().map_err(|_| "invalid object id")?),
                     "refs" => Value::Refs(
                         v.as_array()
@@ -234,6 +237,12 @@ mod tests {
         roundtrip(Value::Refs(vec![ObjectId::new(), ObjectId::new()]));
         roundtrip(Value::List(vec![Value::Int(1), Value::Text("a".into())]));
         roundtrip(Value::Json(serde_json::json!({"points": [[0, 0], [1, 2]]})));
+    }
+
+    #[test]
+    fn explicit_text_tag() {
+        let v = Value::from_json(&serde_json::json!({"text": "=A1-K1"})).expect("valid");
+        assert_eq!(v, Value::Text("=A1-K1".into()));
     }
 
     #[test]

@@ -58,7 +58,8 @@ struct CreateParams {
     #[serde(default)]
     name: Option<String>,
     /// Properties. Strings starting with `=` are expressions (`"= width / 2"`); strings
-    /// like `"12 mm"` become quantities; `{"ref": "<name or id>"}` references an object.
+    /// like `"12 mm"` become quantities; `{"ref": "<name or id>"}` references an object;
+    /// `{"text": "..."}` forces plain text.
     #[serde(default)]
     props: BTreeMap<String, serde_json::Value>,
 }

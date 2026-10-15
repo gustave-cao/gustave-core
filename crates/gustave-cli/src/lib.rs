@@ -198,7 +198,8 @@ fn is_toml_file(path: &Path) -> bool {
     })
 }
 
-fn load(path: &Path) -> Result<Document> {
+/// Loads a document from a `.gustave` file or a `.gustaveproj` folder.
+pub fn load_document(path: &Path) -> Result<Document> {
     if is_project(path) {
         Ok(gustave_vcs::read_project(path)
             .with_context(|| format!("reading {}", path.display()))?)
@@ -207,7 +208,8 @@ fn load(path: &Path) -> Result<Document> {
     }
 }
 
-fn save(doc: &Document, path: &Path) -> Result<()> {
+/// Saves a document to a `.gustave` file or a `.gustaveproj` folder (by extension).
+pub fn save_document(doc: &Document, path: &Path) -> Result<()> {
     if is_project(path) {
         gustave_vcs::write_project(doc, path)?;
     } else {
@@ -318,7 +320,7 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default()
             });
-            save(&Document::new(title), &path)?;
+            save_document(&Document::new(title), &path)?;
             if !cli.json {
                 println!("created {}", path.display());
             }
@@ -332,7 +334,7 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
         } => {
             let params: serde_json::Value =
                 serde_json::from_str(&params).context("--params must be valid JSON")?;
-            let mut session = tk.session(load(&doc)?, "cli");
+            let mut session = tk.session(load_document(&doc)?, "cli");
             let risk = tk.registry.spec(&op).map(|s| s.risk);
             match tk.registry.execute(
                 &mut session,
@@ -348,7 +350,7 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
                         && risk.is_some_and(|r| r != gustave_api::Risk::Read)
                         && !res.changes.is_empty()
                     {
-                        save(&session.doc, &doc)?;
+                        save_document(&session.doc, &doc)?;
                     }
                     if cli.json {
                         print_json(&res)?;
@@ -372,7 +374,7 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
             }
         }
         Command::Summary { doc, markdown } => {
-            let mut d = load(&doc)?;
+            let mut d = load_document(&doc)?;
             d.recompute(&(tk.features)());
             if markdown {
                 print!("{}", gustave_api::summary_markdown(&d));
@@ -382,7 +384,7 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
         }
         Command::Check { doc } => {
             let mut session = tk
-                .session(load(&doc)?, "cli")
+                .session(load_document(&doc)?, "cli")
                 .with_policy(Policy::READ_ONLY);
             let res = tk.registry.execute(
                 &mut session,
@@ -416,7 +418,7 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
             unit,
         } => {
             let d = match doc {
-                Some(p) => load(&p)?,
+                Some(p) => load_document(&p)?,
                 None => Document::new("scratch"),
             };
             let mut session = tk.session(d, "cli").with_policy(Policy::READ_ONLY);
@@ -441,7 +443,7 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
             gustave_storage::save(&d, &file)?;
         }
         Command::Diff { old, new } => {
-            let entries = gustave_vcs::diff(&load(&old)?, &load(&new)?);
+            let entries = gustave_vcs::diff(&load_document(&old)?, &load_document(&new)?);
             if cli.json {
                 print_json(&entries)?;
             } else {
@@ -479,9 +481,9 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
             theirs,
             output,
         } => {
-            let outcome = gustave_vcs::merge3(&load(&base)?, &load(&ours)?, &load(&theirs)?);
+            let outcome = gustave_vcs::merge3(&load_document(&base)?, &load_document(&ours)?, &load_document(&theirs)?);
             let out = output.unwrap_or_else(|| ours.clone());
-            save(&outcome.document, &out)?;
+            save_document(&outcome.document, &out)?;
             if cli.json {
                 print_json(&outcome.conflicts)?;
             } else {
@@ -503,14 +505,14 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
                 },
         } => {
             let d = if doc.exists() {
-                load(&doc)?
+                load_document(&doc)?
             } else {
                 Document::new("untitled")
             };
             let session = tk.session(d, "mcp").with_policy(profile.policy());
             let path = doc.clone();
             let persist: gustave_mcp::PersistFn =
-                Box::new(move |d: &Document| save(d, &path).map_err(|e| e.to_string()));
+                Box::new(move |d: &Document| save_document(d, &path).map_err(|e| e.to_string()));
             let mut server = gustave_mcp::McpServer::new(tk.registry, session, Some(persist));
             match http {
                 Some(addr) => {
