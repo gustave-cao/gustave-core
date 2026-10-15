@@ -160,6 +160,13 @@ enum McpCmd {
         /// Permission profile.
         #[arg(long, value_enum, default_value = "write")]
         profile: Profile,
+        /// Serve the streamable HTTP transport on this loopback address instead of stdio
+        /// (e.g. `127.0.0.1:7420`). A bearer token is printed on stderr.
+        #[arg(long)]
+        http: Option<std::net::SocketAddr>,
+        /// Bearer token for `--http` (generated when omitted).
+        #[arg(long, env = "GUSTAVE_MCP_TOKEN")]
+        token: Option<String>,
     },
 }
 
@@ -448,7 +455,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Command::Mcp {
-            cmd: McpCmd::Serve { doc, profile },
+            cmd:
+                McpCmd::Serve {
+                    doc,
+                    profile,
+                    http,
+                    token,
+                },
         } => {
             let d = if doc.exists() {
                 load(&doc)?
@@ -460,8 +473,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let persist: gustave_mcp::PersistFn =
                 Box::new(move |d: &Document| save(d, &path).map_err(|e| e.to_string()));
             let mut server = gustave_mcp::McpServer::new(registry, session, Some(persist));
-            let stdin = std::io::stdin();
-            server.serve(stdin.lock(), std::io::stdout())?;
+            match http {
+                Some(addr) => {
+                    let token = token.unwrap_or_else(gustave_mcp::generate_token);
+                    server.serve_http(addr, &token, None, |a| {
+                        eprintln!("MCP endpoint: http://{a}/mcp");
+                        eprintln!("Authorization: Bearer {token}");
+                    })?;
+                }
+                None => {
+                    let stdin = std::io::stdin();
+                    server.serve(stdin.lock(), std::io::stdout())?;
+                }
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

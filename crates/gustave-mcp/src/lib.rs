@@ -254,6 +254,96 @@ impl McpServer {
     }
 }
 
+impl McpServer {
+    /// Serves the MCP "streamable HTTP" transport on `addr` (must be a loopback address).
+    ///
+    /// Every request must carry `Authorization: Bearer <token>`. Requests with an `Origin`
+    /// header other than `http://localhost`/`http://127.0.0.1` are rejected (DNS rebinding
+    /// protection). `POST /mcp` takes one JSON-RPC message or batch and answers with JSON;
+    /// `GET /mcp` (server-sent events) is not offered and returns 405.
+    /// `max_requests` stops the server after that many requests (for tests); `None` = forever.
+    pub fn serve_http(
+        &mut self,
+        addr: std::net::SocketAddr,
+        token: &str,
+        max_requests: Option<usize>,
+        ready: impl FnOnce(std::net::SocketAddr),
+    ) -> std::io::Result<()> {
+        if !addr.ip().is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the MCP HTTP transport only listens on loopback addresses",
+            ));
+        }
+        let server = tiny_http::Server::http(addr).map_err(std::io::Error::other)?;
+        let local = server
+            .server_addr()
+            .to_ip()
+            .ok_or_else(|| std::io::Error::other("not an IP listener"))?;
+        ready(local);
+        for (index, mut req) in server.incoming_requests().enumerate() {
+            let header = |name: &str| {
+                req.headers()
+                    .iter()
+                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+                    .map(|h| h.value.as_str().to_string())
+            };
+            let authorized = header("Authorization").as_deref() == Some(&format!("Bearer {token}"));
+            let origin_ok = header("Origin").is_none_or(|o| {
+                ["http://localhost", "http://127.0.0.1", "https://localhost"]
+                    .iter()
+                    .any(|allowed| o == *allowed || o.starts_with(&format!("{allowed}:")))
+            });
+            let json_header =
+                tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                    .map_err(|()| std::io::Error::other("header"))?;
+            let response = if !origin_ok {
+                tiny_http::Response::from_string("forbidden origin").with_status_code(403)
+            } else if !authorized {
+                tiny_http::Response::from_string("unauthorized").with_status_code(401)
+            } else if req.url() != "/mcp" {
+                tiny_http::Response::from_string("not found").with_status_code(404)
+            } else if *req.method() != tiny_http::Method::Post {
+                tiny_http::Response::from_string("method not allowed").with_status_code(405)
+            } else {
+                let mut body = String::new();
+                let limited = std::io::Read::take(req.as_reader(), 16 * 1024 * 1024);
+                let mut limited = limited;
+                std::io::Read::read_to_string(&mut limited, &mut body)?;
+                match self.handle_line(&body) {
+                    Some(resp) => tiny_http::Response::from_string(resp).with_header(json_header),
+                    None => tiny_http::Response::from_string("").with_status_code(202),
+                }
+            };
+            let _ = req.respond(response);
+            if max_requests.is_some_and(|m| index + 1 >= m) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Generates a random bearer token (hex, 128 bits) from the OS clock and process data.
+/// Not a cryptographic RNG; sufficient for a loopback-only, per-session token.
+pub fn generate_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = String::new();
+    for _ in 0..2 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default(),
+        );
+        h.write_u32(std::process::id());
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
 fn tool_error(message: &str) -> Value {
     json!({"content": [{"type": "text", "text": message}], "isError": true})
 }
@@ -367,6 +457,55 @@ mod tests {
         assert_eq!(r["result"]["isError"], true);
         assert!(s.session().doc.is_empty());
         assert_eq!(s.session().audit.len(), 1);
+    }
+
+    #[test]
+    fn http_transport_requires_token_and_loopback() {
+        use std::io::{Read, Write};
+        let (mut s, _) = server(Policy::WRITE);
+        assert!(
+            s.serve_http("0.0.0.0:0".parse().expect("addr"), "t", Some(1), |_| {})
+                .is_err(),
+            "non-loopback must be refused"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = server(Policy::WRITE);
+            s.serve_http(
+                "127.0.0.1:0".parse().expect("addr"),
+                "secret",
+                Some(3),
+                |a| {
+                    let _ = tx.send(a);
+                },
+            )
+        });
+        let addr = rx.recv().expect("ready");
+        let post = |auth: &str, origin: Option<&str>, body: &str| -> String {
+            let mut c = std::net::TcpStream::connect(addr).expect("connect");
+            let origin = origin
+                .map(|o| format!("Origin: {o}\r\n"))
+                .unwrap_or_default();
+            write!(
+                c,
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {auth}\r\n{origin}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("write");
+            let mut out = String::new();
+            c.read_to_string(&mut out).expect("read");
+            out
+        };
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        assert!(post("wrong", None, ping).starts_with("HTTP/1.1 401"));
+        assert!(post("secret", Some("http://evil.example"), ping).starts_with("HTTP/1.1 403"));
+        let ok = post("secret", Some("http://localhost:3000"), ping);
+        assert!(
+            ok.starts_with("HTTP/1.1 200") && ok.contains("\"result\":{}"),
+            "{ok}"
+        );
+        handle.join().expect("thread").expect("served");
+        assert_eq!(generate_token().len(), 32);
     }
 
     #[test]
