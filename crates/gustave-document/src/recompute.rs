@@ -1,5 +1,6 @@
 use crate::feature::evaluate_generic;
 use crate::{Document, EvalContext, FeatureRegistry, ObjectId, ObjectState};
+use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
@@ -18,7 +19,8 @@ pub struct RecomputeReport {
 }
 
 impl Document {
-    /// Recomputes every dirty object in dependency order.
+    /// Recomputes every dirty object in dependency order. Independent objects of the same
+    /// dependency level are evaluated in parallel.
     ///
     /// Objects caught in a dependency cycle are put in error with the cycle described;
     /// objects whose inputs failed are `Blocked`. Errors never abort the whole pass.
@@ -46,24 +48,29 @@ impl Document {
                 users.entry(d).or_default().push(*id);
             }
         }
-        // Stable order: follow document order for ready objects.
-        let mut queue: VecDeque<ObjectId> = self
+        // Waves of independent objects (all inputs evaluated), in document order.
+        let mut wave: Vec<ObjectId> = self
             .objects
             .keys()
             .filter(|id| indeg.get(id) == Some(&0))
             .copied()
             .collect();
-        let mut order = Vec::with_capacity(indeg.len());
-        while let Some(id) = queue.pop_front() {
-            order.push(id);
-            for u in users.get(&id).cloned().unwrap_or_default() {
-                if let Some(n) = indeg.get_mut(&u) {
-                    *n -= 1;
-                    if *n == 0 {
-                        queue.push_back(u);
+        let mut waves: Vec<Vec<ObjectId>> = Vec::new();
+        while !wave.is_empty() {
+            let mut next = Vec::new();
+            for id in &wave {
+                for u in users.get(id).cloned().unwrap_or_default() {
+                    if let Some(n) = indeg.get_mut(&u) {
+                        *n -= 1;
+                        if *n == 0 {
+                            next.push(u);
+                        }
                     }
                 }
             }
+            let pos = |id: &ObjectId| self.objects.get_index_of(id).unwrap_or(usize::MAX);
+            next.sort_by_key(pos);
+            waves.push(std::mem::replace(&mut wave, next));
         }
 
         let mut report = RecomputeReport::default();
@@ -87,48 +94,58 @@ impl Document {
         }
 
         let mut outputs = std::mem::take(&mut self.outputs);
-        for id in order {
-            let Some(obj) = self.objects.get(&id) else {
-                continue;
-            };
-            let t0 = Instant::now();
-            let failed_input = deps[&id].iter().find_map(|d| match self.states.get(d) {
-                Some(ObjectState::Error(_) | ObjectState::Blocked(_)) => {
-                    self.get(*d).map(|o| o.name.clone())
-                }
-                _ => None,
-            });
-            let state = if obj.suppressed {
-                outputs.remove(&id);
-                ObjectState::Ok
-            } else if let Some(name) = failed_input {
-                outputs.remove(&id);
-                ObjectState::Blocked(format!("input `{name}` is in error"))
-            } else {
-                let ctx = EvalContext {
-                    doc: self,
-                    outputs: &outputs,
-                };
-                let result = match registry.get(&obj.kind) {
-                    Some(f) => f.evaluate(&ctx, obj),
-                    None => evaluate_generic(&ctx, obj),
-                };
-                match result {
-                    Ok(out) => {
-                        outputs.insert(id, out);
-                        ObjectState::Ok
+        for wave in waves {
+            let doc: &Document = self;
+            let results: Vec<(ObjectId, ObjectState, Option<crate::Outputs>, u128)> = wave
+                .par_iter()
+                .filter_map(|id| {
+                    let obj = doc.objects.get(id)?;
+                    let t0 = Instant::now();
+                    let failed_input = deps[id].iter().find_map(|d| match doc.states.get(d) {
+                        Some(ObjectState::Error(_) | ObjectState::Blocked(_)) => {
+                            doc.get(*d).map(|o| o.name.clone())
+                        }
+                        _ => None,
+                    });
+                    let (state, out) = if obj.suppressed {
+                        (ObjectState::Ok, None)
+                    } else if let Some(name) = failed_input {
+                        (
+                            ObjectState::Blocked(format!("input `{name}` is in error")),
+                            None,
+                        )
+                    } else {
+                        let ctx = EvalContext {
+                            doc,
+                            outputs: &outputs,
+                        };
+                        let result = match registry.get(&obj.kind) {
+                            Some(f) => f.evaluate(&ctx, obj),
+                            None => evaluate_generic(&ctx, obj),
+                        };
+                        match result {
+                            Ok(out) => (ObjectState::Ok, Some(out)),
+                            Err(e) => (ObjectState::Error(e), None),
+                        }
+                    };
+                    Some((*id, state, out, t0.elapsed().as_micros()))
+                })
+                .collect();
+            for (id, state, out, us) in results {
+                match out {
+                    Some(o) => {
+                        outputs.insert(id, o);
                     }
-                    Err(e) => {
+                    None => {
                         outputs.remove(&id);
-                        ObjectState::Error(e)
                     }
                 }
-            };
-            report.evaluated += 1;
-            report
-                .timings_us
-                .push((obj.name.clone(), t0.elapsed().as_micros()));
-            self.states.insert(id, state);
+                report.evaluated += 1;
+                if let Some(o) = self.objects.get(&id) {
+                    report.timings_us.push((o.name.clone(), us));
+                }
+                self.states.insert(id, state);
+            }
         }
         self.outputs = outputs;
 

@@ -16,6 +16,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 indexmap = { workspace = true }
+rayon = "1"
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -211,3 +211,25 @@ fn generic_objects_evaluate_their_expressions() {
     assert_eq!(area.dimension(), gustave_units::Dimension::AREA);
     assert!((area.base_value() - 400.0).abs() < 1e-9);
 }
+
+#[test]
+fn large_documents_recompute_correctly_in_parallel() {
+    let mut doc = Document::new("big");
+    doc.transact("p", "test", |tx| {
+        tx.add(param("base", "1 mm"))?;
+        for i in 0..2000 {
+            // Wide level (independent) + a few chained ones.
+            tx.add(param(&format!("w{i}"), &format!("base * {i}")))?;
+        }
+        tx.add(param("sum", "w10 + w20 + w1999"))?;
+        Ok::<_, DocError>(())
+    })
+    .expect("ok");
+    let r = doc.recompute(&FeatureRegistry::default());
+    assert!(r.errors.is_empty());
+    assert_eq!(r.evaluated, 2002);
+    assert_eq!(
+        value_of(&doc, "sum"),
+        Some(Value::Quantity(Quantity::mm(2029.0)))
+    );
+}
