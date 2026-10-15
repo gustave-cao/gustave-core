@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8c1172bcf16ae25990ccba4efdb5fe36708c1e9ba23a8ec547a17eca79ccbce5 # shrinks to truth = [(40.84061331194981, -46.330605474970895), (40.825666386524944, 0.0), (0.0, 0.0), (45.806523175629515, -47.68280030836313)], noise = [(0.13553312642682264, 0.0), (0.1353261723588548, 0.0), (0.0, 0.0), (-0.14154227562585545, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)], picks = [HDist(1, 4), HDist(0, 3), Distance(4, 3), Angle(3, 4)], radius = 3.0

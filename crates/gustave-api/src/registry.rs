@@ -279,6 +279,7 @@ impl Registry {
             policy: session.policy,
             origin: session.origin.clone(),
             audit: Vec::new(),
+            dry_run: true,
         };
         let before = session.doc.clone();
         let outcome = op.run(&mut scratch, params.clone());
@@ -322,6 +323,7 @@ impl Registry {
                 policy: session.policy,
                 origin: session.origin.clone(),
                 audit: Vec::new(),
+                dry_run: true,
             };
             let result = op.run(&mut scratch, params)?;
             let report = scratch.doc.recompute(&scratch.features);

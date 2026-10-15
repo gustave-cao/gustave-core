@@ -24,7 +24,7 @@ gustave-api = { path = "crates/gustave-api", version = "0.1" }
 gustave-mcp = { path = "crates/gustave-mcp", version = "0.1" }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 toml = "0.8"
 uuid = { version = "1", features = ["v7", "serde"] }
 blake3 = "1"

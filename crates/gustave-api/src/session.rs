@@ -78,6 +78,9 @@ pub struct Session {
     pub origin: String,
     /// Audit log of this session.
     pub audit: Vec<AuditEntry>,
+    /// `true` while an operation runs as a dry run (preview): operations with side effects
+    /// outside the document (writing files, network) must not perform them.
+    pub dry_run: bool,
 }
 
 impl Session {
@@ -89,6 +92,7 @@ impl Session {
             policy: Policy::default(),
             origin: origin.into(),
             audit: Vec::new(),
+            dry_run: false,
         }
     }
 

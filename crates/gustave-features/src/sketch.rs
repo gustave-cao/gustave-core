@@ -297,6 +297,21 @@ struct ConstraintAdded {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct ArcParams {
+    /// Sketch name.
+    sketch: String,
+    /// Centre `[x, y]`.
+    center: [serde_json::Value; 2],
+    /// Start point `[x, y]` (the arc runs counter-clockwise from start to end).
+    start: [serde_json::Value; 2],
+    /// End point `[x, y]`.
+    end: [serde_json::Value; 2],
+    /// Construction geometry.
+    #[serde(default)]
+    construction: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct ConstructionParams {
     /// Sketch name.
     sketch: String,
@@ -492,6 +507,34 @@ pub fn register_sketch_ops(r: &mut Registry) {
                     props.push((format!("dim_{}", id.0), dim_value(v)));
                 }
                 Ok(ConstraintAdded { constraint: id.0 })
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "sketch.add_arc",
+        "Add an arc",
+        "Adds a counter-clockwise arc from `start` to `end` around `center` (the radius is \
+         implied; the solver makes |center-start| = |center-end|). Returns the arc id and its \
+         centre, start and end point ids.",
+        Risk::Write,
+        vec![(
+            "Quarter arc",
+            json!({"sketch": "Profile", "center": [0, 0], "start": [10, 0], "end": [0, 10]}),
+        )],
+        |s, p: ArcParams| {
+            let pt = |v: &[serde_json::Value; 2]| -> Result<Point2, OpError> {
+                Ok(Point2::new(length(&v[0])?, length(&v[1])?))
+            };
+            let (c, a, b) = (pt(&p.center)?, pt(&p.start)?, pt(&p.end)?);
+            edit(s, &p.sketch, "Add arc", |sk_, _| {
+                let (pc, pa, pb) = (sk_.add_point(c), sk_.add_point(a), sk_.add_point(b));
+                let arc = sk_.add_arc(pc, pa, pb).map_err(sk)?;
+                sk_.set_construction(arc.0, p.construction).map_err(sk)?;
+                Ok(EntityIds {
+                    entity: arc.0.0,
+                    points: vec![pc.0.0, pa.0.0, pb.0.0],
+                })
             })
         },
     ));
@@ -833,6 +876,27 @@ mod tests {
         assert!(res.dry_run && !res.changes.is_empty());
         assert_ne!(doc, before);
         assert_eq!(s.doc, before);
+    }
+
+    #[test]
+    fn arcs_can_be_added() {
+        let r = crate::full_registry();
+        let mut s = crate::session(gustave_document::Document::new("t"), "test");
+        run(&mut s, &r, "sketch.create", json!({"name": "S"}));
+        let a = run(
+            &mut s,
+            &r,
+            "sketch.add_arc",
+            json!({"sketch": "S", "center": [0, 0], "start": [10, 0], "end": [0, 10]}),
+        );
+        assert_eq!(a["points"].as_array().expect("points").len(), 3);
+        let st = run(&mut s, &r, "sketch.status", json!({"sketch": "S"}));
+        assert!(
+            st["status"]
+                .as_str()
+                .expect("status")
+                .starts_with("under-constrained")
+        );
     }
 
     #[test]
