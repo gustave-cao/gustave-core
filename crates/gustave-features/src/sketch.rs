@@ -126,6 +126,10 @@ impl Feature for SketchFeature {
             "solved".into(),
             Value::Json(serde_json::to_value(&sketch).map_err(|e| e.to_string())?),
         );
+        out.insert(
+            "freedom".into(),
+            Value::Json(serde_json::to_value(&report.entity_freedom).map_err(|e| e.to_string())?),
+        );
         out.extend(dims);
         Ok(out)
     }
@@ -247,6 +251,9 @@ struct LineParams {
     start: [serde_json::Value; 2],
     /// End `[x, y]`.
     end: [serde_json::Value; 2],
+    /// Construction geometry (not part of profiles).
+    #[serde(default)]
+    construction: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -257,6 +264,9 @@ struct CircleParams {
     center: [serde_json::Value; 2],
     /// Radius.
     radius: serde_json::Value,
+    /// Construction geometry (not part of profiles).
+    #[serde(default)]
+    construction: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -284,6 +294,16 @@ struct ConstraintParams {
 struct ConstraintAdded {
     /// Constraint id.
     constraint: u32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ConstructionParams {
+    /// Sketch name.
+    sketch: String,
+    /// Entity id.
+    entity: u32,
+    /// `true` for construction geometry.
+    construction: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -408,6 +428,7 @@ pub fn register_sketch_ops(r: &mut Registry) {
             let b = Point2::new(length(&p.end[0])?, length(&p.end[1])?);
             edit(s, &p.sketch, "Add line", |sk_, _| {
                 let l = sk_.add_line_xy(a, b);
+                sk_.set_construction(l.0, p.construction).map_err(sk)?;
                 let (pa, pb) = sk_.line_points(l).map_err(sk)?;
                 Ok(EntityIds {
                     entity: l.0.0,
@@ -432,6 +453,7 @@ pub fn register_sketch_ops(r: &mut Registry) {
             edit(s, &p.sketch, "Add circle", |sk_, _| {
                 let center = sk_.add_point(c);
                 let circle = sk_.add_circle(center, r).map_err(sk)?;
+                sk_.set_construction(circle.0, p.construction).map_err(sk)?;
                 Ok(EntityIds {
                     entity: circle.0.0,
                     points: vec![center.0.0],
@@ -470,6 +492,23 @@ pub fn register_sketch_ops(r: &mut Registry) {
                     props.push((format!("dim_{}", id.0), dim_value(v)));
                 }
                 Ok(ConstraintAdded { constraint: id.0 })
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "sketch.set_construction",
+        "Toggle construction geometry",
+        "Marks an entity as construction geometry (drawn dashed, ignored by profiles) or not.",
+        Risk::Write,
+        vec![(
+            "Axis line",
+            json!({"sketch": "Profile", "entity": 3, "construction": true}),
+        )],
+        |s, p: ConstructionParams| {
+            edit(s, &p.sketch, "Set construction", |sk_, _| {
+                sk_.set_construction(gustave_sketch::EntityId(p.entity), p.construction)
+                    .map_err(sk)
             })
         },
     ));
@@ -751,6 +790,49 @@ mod tests {
             )
             .expect("op runs");
         assert!(!res.errors.is_empty(), "conflict must be reported");
+    }
+
+    #[test]
+    fn construction_freedom_and_preview() {
+        let r = crate::full_registry();
+        let mut s = crate::session(gustave_document::Document::new("t"), "test");
+        run(&mut s, &r, "sketch.create", json!({"name": "S"}));
+        let l = run(
+            &mut s,
+            &r,
+            "sketch.add_line",
+            json!({"sketch": "S", "start": [0, 0], "end": [10, 0], "construction": true}),
+        );
+        let st = run(&mut s, &r, "sketch.status", json!({"sketch": "S"}));
+        let line = st["entities"]
+            .as_array()
+            .expect("entities")
+            .iter()
+            .find(|e| e["id"] == l["entity"])
+            .expect("line");
+        assert_eq!(line["entity"]["construction"], true, "{line}");
+        run(
+            &mut s,
+            &r,
+            "sketch.set_construction",
+            json!({"sketch": "S", "entity": l["entity"], "construction": false}),
+        );
+        let id = s.doc.by_name("S").expect("S").id;
+        let freedom = &s.doc.outputs(id).expect("outputs")["freedom"];
+        assert!(matches!(freedom, Value::Json(serde_json::Value::Array(a)) if !a.is_empty()));
+
+        // Preview returns the modified document without applying it.
+        let before = s.doc.clone();
+        let (res, doc) = r
+            .preview(
+                &mut s,
+                "sketch.add_circle",
+                json!({"sketch": "S", "center": [5, 5], "radius": 1}),
+            )
+            .expect("preview");
+        assert!(res.dry_run && !res.changes.is_empty());
+        assert_ne!(doc, before);
+        assert_eq!(s.doc, before);
     }
 
     #[test]

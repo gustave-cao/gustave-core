@@ -481,7 +481,11 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
             theirs,
             output,
         } => {
-            let outcome = gustave_vcs::merge3(&load_document(&base)?, &load_document(&ours)?, &load_document(&theirs)?);
+            let outcome = gustave_vcs::merge3(
+                &load_document(&base)?,
+                &load_document(&ours)?,
+                &load_document(&theirs)?,
+            );
             let out = output.unwrap_or_else(|| ours.clone());
             save_document(&outcome.document, &out)?;
             if cli.json {

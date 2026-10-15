@@ -254,6 +254,59 @@ impl Registry {
         outcome
     }
 
+    /// Dry run that also returns the resulting (recomputed) document, e.g. to draw a ghost
+    /// preview. Permission checks and audit apply as for [`Registry::execute`].
+    pub fn preview(
+        &self,
+        session: &mut Session,
+        id: &str,
+        params: serde_json::Value,
+    ) -> Result<(ExecResult, gustave_document::Document), OpError> {
+        let op = self
+            .ops
+            .get(id)
+            .ok_or_else(|| OpError::UnknownOperation(id.to_string()))?;
+        let risk = op.spec().risk;
+        if !session.policy.allows(risk) {
+            return Err(OpError::PermissionDenied {
+                op: id.to_string(),
+                risk,
+            });
+        }
+        let mut scratch = Session {
+            doc: session.doc.clone(),
+            features: session.features.clone(),
+            policy: session.policy,
+            origin: session.origin.clone(),
+            audit: Vec::new(),
+        };
+        let before = session.doc.clone();
+        let outcome = op.run(&mut scratch, params.clone());
+        session.audit.push(AuditEntry {
+            op: id.to_string(),
+            risk,
+            origin: session.origin.clone(),
+            params,
+            dry_run: true,
+            outcome: match &outcome {
+                Ok(_) => "ok".into(),
+                Err(e) => e.to_string(),
+            },
+        });
+        let result = outcome?;
+        let report = scratch.doc.recompute(&scratch.features);
+        Ok((
+            ExecResult {
+                op: id.to_string(),
+                result,
+                changes: changes(&before, &scratch.doc),
+                dry_run: true,
+                errors: report.errors,
+            },
+            scratch.doc,
+        ))
+    }
+
     fn run_inner(
         &self,
         session: &mut Session,
