@@ -168,6 +168,35 @@ impl Transform3 {
         }
         Transform3 { m: r }
     }
+    /// Determinant of the linear part (negative for mirror transforms).
+    pub fn determinant(&self) -> f64 {
+        let m = &self.m;
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    }
+
+    /// Inverse transform, or `None` if the linear part is singular.
+    pub fn inverse(&self) -> Option<Transform3> {
+        let det = self.determinant();
+        if det.abs() < 1e-300 || !det.is_finite() {
+            return None;
+        }
+        let m = &self.m;
+        let inv_det = 1.0 / det;
+        let mut r = [[0.0; 4]; 3];
+        // Inverse of the 3×3 linear part via the adjugate, then translation -R⁻¹ t.
+        for (i, row) in r.iter_mut().enumerate() {
+            let (c, d) = ((i + 1) % 3, (i + 2) % 3);
+            for (j, cell) in row.iter_mut().take(3).enumerate() {
+                let (a, b) = ((j + 1) % 3, (j + 2) % 3);
+                *cell = (m[a][c] * m[b][d] - m[a][d] * m[b][c]) * inv_det;
+            }
+            row[3] = -(0..3).map(|k| row[k] * m[k][3]).sum::<f64>();
+        }
+        Some(Transform3 { m: r })
+    }
+
     /// Transforms a point.
     pub fn apply_point(&self, p: Point3) -> Point3 {
         let v = self.apply_vec(p.to_vec());
@@ -226,6 +255,25 @@ mod tests {
         assert_relative_eq!(p.x, 0.0, epsilon = 1e-12);
         assert_relative_eq!(p.y, 1.0, epsilon = 1e-12);
         assert_relative_eq!(p.z, 10.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn transform3_inverse_roundtrip() {
+        let t = Transform3::rotation(Vec3::new(1.0, 2.0, 3.0), 0.7)
+            .then(&Transform3::translation(Vec3::new(5.0, -2.0, 1.0)));
+        let inv = t.inverse().expect("invertible");
+        let p = Point3::new(0.3, -4.0, 2.5);
+        let q = inv.apply_point(t.apply_point(p));
+        assert_relative_eq!(q.x, p.x, epsilon = 1e-12);
+        assert_relative_eq!(q.y, p.y, epsilon = 1e-12);
+        assert_relative_eq!(q.z, p.z, epsilon = 1e-12);
+        assert_relative_eq!(t.determinant(), 1.0, epsilon = 1e-12);
+        let mut mirror = Transform3::IDENTITY;
+        mirror.m[0][0] = -1.0;
+        assert_relative_eq!(mirror.determinant(), -1.0);
+        let mut flat = Transform3::IDENTITY;
+        flat.m[2][2] = 0.0;
+        assert!(flat.inverse().is_none());
     }
 
     #[test]
