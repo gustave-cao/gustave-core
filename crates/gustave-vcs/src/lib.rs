@@ -11,5 +11,7 @@ pub mod project;
 mod toml_emit;
 
 pub use diff::{DiffEntry, diff};
-pub use merge::{Conflict, MergeOutcome, merge_object, merge_object_toml, merge_project_toml, merge3};
+pub use merge::{
+    Conflict, MergeOutcome, merge_object, merge_object_toml, merge_project_toml, merge3,
+};
 pub use project::{ProjectError, read_project, write_project};

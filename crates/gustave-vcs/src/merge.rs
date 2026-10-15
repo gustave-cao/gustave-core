@@ -336,11 +336,18 @@ pub fn merge_project_toml(
     let mut meta = om.clone();
     for (field, b, o, t) in [
         ("title", &bm.title, &om.title, &tm.title),
-        ("length_unit", &bm.length_unit, &om.length_unit, &tm.length_unit),
+        (
+            "length_unit",
+            &bm.length_unit,
+            &om.length_unit,
+            &tm.length_unit,
+        ),
         ("angle_unit", &bm.angle_unit, &om.angle_unit, &tm.angle_unit),
     ] {
         let v = pick(b, o, t).unwrap_or_else(|()| {
-            conflicts.push(Conflict::Metadata { field: field.into() });
+            conflicts.push(Conflict::Metadata {
+                field: field.into(),
+            });
             o.clone()
         });
         match field {
@@ -350,9 +357,16 @@ pub fn merge_project_toml(
         }
     }
     let removed_by_them: HashSet<_> = bo.iter().filter(|id| !to.contains(id)).collect();
-    let mut order: Vec<ObjectId> =
-        oo.iter().filter(|id| !removed_by_them.contains(id)).copied().collect();
-    order.extend(to.iter().filter(|id| !oo.contains(id) && !bo.contains(id)).copied());
+    let mut order: Vec<ObjectId> = oo
+        .iter()
+        .filter(|id| !removed_by_them.contains(id))
+        .copied()
+        .collect();
+    order.extend(
+        to.iter()
+            .filter(|id| !oo.contains(id) && !bo.contains(id))
+            .copied(),
+    );
     // Render with placeholder objects: names are comments only, so use ids.
     let objects: Vec<Object> = order
         .iter()
@@ -384,11 +398,15 @@ mod tests {
     fn object_and_project_file_merges() {
         let (base, a, _) = base();
         let mut ours = base.clone();
-        ours.transact("o", "t", |tx| tx.set(a, "value", Some(Value::Expr("10 mm".into()))))
-            .expect("ours");
+        ours.transact("o", "t", |tx| {
+            tx.set(a, "value", Some(Value::Expr("10 mm".into())))
+        })
+        .expect("ours");
         let mut theirs = base.clone();
         theirs
-            .transact("t", "t", |tx| tx.set(a, "note", Some(Value::Text("z".into()))))
+            .transact("t", "t", |tx| {
+                tx.set(a, "note", Some(Value::Text("z".into())))
+            })
             .expect("theirs");
         let f = |d: &Document| crate::project::object_to_toml(d.get(a).expect("a"));
         let (text, c) = merge_object_toml(&f(&base), &f(&ours), &f(&theirs)).expect("merge");
@@ -396,7 +414,9 @@ mod tests {
         assert!(text.contains("10 mm") && text.contains("\"z\""), "{text}");
 
         let mut theirs2 = base.clone();
-        theirs2.transact("t", "t", |tx| tx.add(Object::new("core.parameter", "new"))).expect("add");
+        theirs2
+            .transact("t", "t", |tx| tx.add(Object::new("core.parameter", "new")))
+            .expect("add");
         let p = crate::project::project_to_toml;
         let (text, c) = merge_project_toml(&p(&base), &p(&ours), &p(&theirs2)).expect("merge");
         assert!(c.is_empty());

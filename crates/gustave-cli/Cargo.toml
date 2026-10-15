@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 gustave-api = { workspace = true }
+gustave-features = { workspace = true }
 gustave-document = { workspace = true }
 gustave-storage = { workspace = true }
 gustave-vcs = { workspace = true }

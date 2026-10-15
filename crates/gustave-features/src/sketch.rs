@@ -1,0 +1,804 @@
+//! `sketch.sketch` objects: a parametric 2D sketch whose dimensions are driven by
+//! expressions.
+//!
+//! Properties:
+//! - `sketch` (`json`): the serialized [`gustave_sketch::Sketch`] (geometry kept close to
+//!   the last solution so that solving moves things minimally);
+//! - `dim_<n>` (`expr` or `quantity`): value of dimensional constraint `n`.
+//!
+//! Outputs: `status`, `dof`, `converged`, `max_residual`, `solved` (json) and the evaluated
+//! value of every `dim_<n>`.
+
+use gustave_api::{OpError, Registry, Risk, Session, TypedOp};
+use gustave_document::{
+    DocError, EvalContext, Feature, Object, ObjectId, Outputs, Transaction, Value,
+};
+use gustave_math::Point2;
+use gustave_sketch::{Constraint, ConstraintId, PointId, Sketch, SketchStatus, SolveReport};
+use gustave_units::{Dimension, Quantity};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+const KIND: &str = "sketch.sketch";
+
+/// Dimension (length or angle) expected by a dimensional constraint.
+fn constraint_dimension(c: &Constraint) -> Option<Dimension> {
+    let j = serde_json::to_value(c).ok()?;
+    let (name, body) = j.as_object()?.iter().next()?;
+    body.get("value")?;
+    Some(if name.contains("Angle") {
+        Dimension::ANGLE
+    } else {
+        Dimension::LENGTH
+    })
+}
+
+fn load_sketch(o: &Object) -> Result<Sketch, String> {
+    match o.props.get("sketch") {
+        Some(Value::Json(j)) => serde_json::from_value(j.clone()).map_err(|e| e.to_string()),
+        None => Ok(Sketch::new()),
+        Some(other) => Err(format!("`sketch` must be json, got {}", other.type_name())),
+    }
+}
+
+fn status_text(r: &SolveReport) -> String {
+    match &r.status {
+        SketchStatus::FullyConstrained => "fully constrained".into(),
+        SketchStatus::UnderConstrained { dof } => format!("under-constrained ({dof} DOF)"),
+        SketchStatus::OverConstrained {
+            redundant,
+            conflicting,
+        } => format!("over-constrained (redundant: {redundant:?}, conflicting: {conflicting:?})"),
+    }
+}
+
+/// Applies the `dim_<n>` properties (evaluated through `eval`) to the sketch.
+fn apply_dimensions(
+    sketch: &mut Sketch,
+    o: &Object,
+    mut eval: impl FnMut(&Value) -> Result<Value, String>,
+) -> Result<Vec<(String, Value)>, String> {
+    let mut out = Vec::new();
+    for (k, v) in &o.props {
+        let Some(n) = k.strip_prefix("dim_") else {
+            continue;
+        };
+        let id = ConstraintId(
+            n.parse()
+                .map_err(|_| format!("invalid dimension key `{k}`"))?,
+        );
+        let c = sketch
+            .constraint(id)
+            .ok_or_else(|| format!("{k}: no constraint {n}"))?;
+        let expected = constraint_dimension(c).ok_or_else(|| format!("{k}: not a dimension"))?;
+        let value = eval(v).map_err(|e| format!("{k}: {e}"))?;
+        let q = value
+            .as_quantity()
+            .ok_or_else(|| format!("{k}: not a quantity"))?;
+        // Dimensionless numbers are accepted as mm / rad.
+        if q.dimension() != expected && !q.dimension().is_none() {
+            return Err(format!("{k}: expected {expected}, got {}", q.dimension()));
+        }
+        sketch
+            .set_dimension(id, q.base_value())
+            .map_err(|e| format!("{k}: {e}"))?;
+        out.push((
+            k.clone(),
+            Value::Quantity(Quantity::from_base(q.base_value(), expected)),
+        ));
+    }
+    Ok(out)
+}
+
+/// Evaluator of `sketch.sketch` objects.
+pub struct SketchFeature;
+
+impl Feature for SketchFeature {
+    fn kind(&self) -> &'static str {
+        KIND
+    }
+
+    fn evaluate(&self, ctx: &EvalContext<'_>, object: &Object) -> Result<Outputs, String> {
+        let mut sketch = load_sketch(object)?;
+        let dims = apply_dimensions(&mut sketch, object, |v| ctx.eval_value(v))?;
+        let report = sketch.solve();
+        if let SketchStatus::OverConstrained { conflicting, .. } = &report.status {
+            if !conflicting.is_empty() {
+                return Err(format!(
+                    "conflicting constraints {conflicting:?}: {}",
+                    status_text(&report)
+                ));
+            }
+        }
+        if !report.converged {
+            return Err(format!(
+                "sketch did not converge (max residual {:.3e})",
+                report.max_residual
+            ));
+        }
+        let mut out = Outputs::new();
+        out.insert("status".into(), Value::Text(status_text(&report)));
+        out.insert("dof".into(), Value::Int(report.dof as i64));
+        out.insert("converged".into(), Value::Bool(report.converged));
+        out.insert("max_residual".into(), Value::Real(report.max_residual));
+        out.insert(
+            "solved".into(),
+            Value::Json(serde_json::to_value(&sketch).map_err(|e| e.to_string())?),
+        );
+        out.extend(dims);
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Operations
+// ---------------------------------------------------------------------------------------
+
+fn length(v: &serde_json::Value) -> Result<f64, OpError> {
+    match v {
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .ok_or_else(|| OpError::Failed("bad number".into())),
+        serde_json::Value::String(s) => {
+            let q: Quantity = s
+                .parse()
+                .map_err(|e: gustave_units::UnitError| OpError::Failed(e.to_string()))?;
+            if q.dimension() != Dimension::LENGTH && !q.dimension().is_none() {
+                return Err(OpError::Failed(format!("`{s}` is not a length")));
+            }
+            Ok(q.base_value())
+        }
+        _ => Err(OpError::Failed(
+            "expected a number (mm) or a length like \"12 mm\"".into(),
+        )),
+    }
+}
+
+fn sketch_obj(s: &Session, name: &str) -> Result<(ObjectId, Sketch), OpError> {
+    let o = s.doc.resolve(name)?;
+    if o.kind != KIND {
+        return Err(OpError::Failed(format!(
+            "`{name}` is a {}, not a sketch",
+            o.kind
+        )));
+    }
+    Ok((o.id, load_sketch(o).map_err(OpError::Failed)?))
+}
+
+/// Re-solves with current dimension values (to keep stored geometry near the solution)
+/// and stores the sketch.
+fn store(t: &mut Transaction<'_>, id: ObjectId, mut sketch: Sketch) -> Result<(), DocError> {
+    if let Some(o) = t.doc().get(id) {
+        let snapshot = o.clone();
+        let doc = t.doc();
+        let _ = apply_dimensions(&mut sketch, &snapshot, |v| match v {
+            Value::Expr(src) => EvalContext::evaluate_in(doc, src).map(Value::Quantity),
+            other => Ok(other.clone()),
+        });
+    }
+    let _ = sketch.solve();
+    let json = serde_json::to_value(&sketch).unwrap_or(serde_json::Value::Null);
+    t.set(id, "sketch", Some(Value::Json(json)))
+}
+
+fn edit<R>(
+    s: &mut Session,
+    sketch_name: &str,
+    label: &str,
+    f: impl FnOnce(&mut Sketch, &mut Vec<(String, Value)>) -> Result<R, OpError>,
+) -> Result<R, OpError> {
+    s.doc.recompute(&s.features);
+    let (id, mut sketch) = sketch_obj(s, sketch_name)?;
+    let mut props = Vec::new();
+    let r = f(&mut sketch, &mut props)?;
+    let origin = s.origin.clone();
+    s.doc
+        .transact(format!("{label} ({sketch_name})"), origin, |t| {
+            for (k, v) in props {
+                t.set(id, &k, Some(v))?;
+            }
+            store(t, id, sketch)
+        })?;
+    Ok(r)
+}
+
+fn dim_value(v: &str) -> Value {
+    match v.trim().strip_prefix('=') {
+        Some(e) => Value::Expr(e.trim().to_string()),
+        None => Value::Expr(v.trim().to_string()),
+    }
+}
+
+fn sk(e: gustave_sketch::SketchError) -> OpError {
+    OpError::Failed(e.to_string())
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CreateParams {
+    /// Sketch name (generated when omitted).
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Created {
+    name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct PointParams {
+    /// Sketch name.
+    sketch: String,
+    /// X (number in mm or length string).
+    x: serde_json::Value,
+    /// Y (number in mm or length string).
+    y: serde_json::Value,
+    /// Fix the point in place.
+    #[serde(default)]
+    fixed: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct LineParams {
+    /// Sketch name.
+    sketch: String,
+    /// Start `[x, y]` (mm numbers or length strings).
+    start: [serde_json::Value; 2],
+    /// End `[x, y]`.
+    end: [serde_json::Value; 2],
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CircleParams {
+    /// Sketch name.
+    sketch: String,
+    /// Centre `[x, y]`.
+    center: [serde_json::Value; 2],
+    /// Radius.
+    radius: serde_json::Value,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct EntityIds {
+    /// Main entity id.
+    entity: u32,
+    /// Ids of the defining points.
+    points: Vec<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ConstraintParams {
+    /// Sketch name.
+    sketch: String,
+    /// Constraint, e.g. `{"Horizontal": {"line": 3}}` or
+    /// `{"Distance": {"a": 1, "b": 2, "value": 0}}` (ids are entity numbers).
+    #[schemars(with = "serde_json::Value")]
+    constraint: serde_json::Value,
+    /// For dimensional constraints: driving expression, e.g. `"width / 2"` or `"30 deg"`.
+    #[serde(default)]
+    value: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ConstraintAdded {
+    /// Constraint id.
+    constraint: u32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct DimParams {
+    /// Sketch name.
+    sketch: String,
+    /// Constraint id.
+    constraint: u32,
+    /// Driving expression.
+    value: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RectParams {
+    /// Sketch name.
+    sketch: String,
+    /// Corner `[x, y]` (fixed when `fix_corner` is true).
+    #[serde(default = "zero2")]
+    corner: [serde_json::Value; 2],
+    /// Width expression, e.g. `"80 mm"` or `"width"`.
+    width: String,
+    /// Height expression.
+    height: String,
+    /// Fix the corner (default true).
+    #[serde(default = "yes")]
+    fix_corner: bool,
+}
+
+fn zero2() -> [serde_json::Value; 2] {
+    [json!(0.0), json!(0.0)]
+}
+fn yes() -> bool {
+    true
+}
+
+#[derive(Serialize, JsonSchema)]
+struct RectIds {
+    /// Lines (bottom, right, top, left).
+    lines: Vec<u32>,
+    /// Corner points (counter-clockwise from the first corner).
+    corners: Vec<u32>,
+    /// Width and height constraint ids.
+    dimensions: Vec<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SketchParam {
+    /// Sketch name.
+    sketch: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Status {
+    status: String,
+    dof: usize,
+    converged: bool,
+    entities: Vec<serde_json::Value>,
+    constraints: Vec<serde_json::Value>,
+}
+
+/// Registers `sketch.*` operations.
+pub fn register_sketch_ops(r: &mut Registry) {
+    r.register(TypedOp::new(
+        "sketch.create",
+        "Create a sketch",
+        "Creates an empty 2D sketch (units: mm, radians).",
+        Risk::Write,
+        vec![("New sketch", json!({"name": "Profile"}))],
+        |s, p: CreateParams| {
+            let name = p.name.unwrap_or_else(|| s.doc.unique_name("Sketch"));
+            let mut o = Object::new(KIND, name.clone());
+            o.props.insert(
+                "sketch".into(),
+                Value::Json(
+                    serde_json::to_value(Sketch::new())
+                        .map_err(|e| OpError::Failed(e.to_string()))?,
+                ),
+            );
+            let origin = s.origin.clone();
+            s.doc
+                .transact(format!("Create {name}"), origin, |t| t.add(o))?;
+            Ok(Created { name })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "sketch.add_point",
+        "Add a point",
+        "Adds a point to a sketch; returns its entity id.",
+        Risk::Write,
+        vec![(
+            "Fixed origin",
+            json!({"sketch": "Profile", "x": 0, "y": 0, "fixed": true}),
+        )],
+        |s, p: PointParams| {
+            let at = Point2::new(length(&p.x)?, length(&p.y)?);
+            edit(s, &p.sketch, "Add point", |sk_, _| {
+                let id = if p.fixed {
+                    sk_.add_fixed_point(at)
+                } else {
+                    sk_.add_point(at)
+                };
+                Ok(EntityIds {
+                    entity: id.0.0,
+                    points: vec![id.0.0],
+                })
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "sketch.add_line",
+        "Add a line",
+        "Adds a line segment; returns the line id and its two point ids.",
+        Risk::Write,
+        vec![(
+            "Line",
+            json!({"sketch": "Profile", "start": [0, 0], "end": ["50 mm", 0]}),
+        )],
+        |s, p: LineParams| {
+            let a = Point2::new(length(&p.start[0])?, length(&p.start[1])?);
+            let b = Point2::new(length(&p.end[0])?, length(&p.end[1])?);
+            edit(s, &p.sketch, "Add line", |sk_, _| {
+                let l = sk_.add_line_xy(a, b);
+                let (pa, pb) = sk_.line_points(l).map_err(sk)?;
+                Ok(EntityIds {
+                    entity: l.0.0,
+                    points: vec![pa.0.0, pb.0.0],
+                })
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "sketch.add_circle",
+        "Add a circle",
+        "Adds a circle; returns the circle id and its centre point id.",
+        Risk::Write,
+        vec![(
+            "Hole",
+            json!({"sketch": "Profile", "center": [20, 10], "radius": "3 mm"}),
+        )],
+        |s, p: CircleParams| {
+            let c = Point2::new(length(&p.center[0])?, length(&p.center[1])?);
+            let r = length(&p.radius)?;
+            edit(s, &p.sketch, "Add circle", |sk_, _| {
+                let center = sk_.add_point(c);
+                let circle = sk_.add_circle(center, r).map_err(sk)?;
+                Ok(EntityIds {
+                    entity: circle.0.0,
+                    points: vec![center.0.0],
+                })
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "sketch.add_constraint",
+        "Add a constraint",
+        "Adds a geometric or dimensional constraint. Kinds: Coincident, PointOnLine, \
+         PointOnCircle, Horizontal, Vertical, Parallel, Perpendicular, TangentLineCircle, \
+         TangentCircles, EqualLength, EqualRadius, Symmetric, Midpoint, Distance, \
+         PointLineDistance, HorizontalDistance, VerticalDistance, Angle, Radius, Diameter, \
+         Fixed. For dimensional constraints, pass `value` as an expression to drive it \
+         parametrically.",
+        Risk::Write,
+        vec![
+            ("Horizontal line", json!({"sketch": "Profile", "constraint": {"Horizontal": {"line": 2}}})),
+            (
+                "Driven distance",
+                json!({"sketch": "Profile", "constraint": {"Distance": {"a": 0, "b": 1, "value": 0}}, "value": "width"}),
+            ),
+        ],
+        |s, p: ConstraintParams| {
+            let c: Constraint = serde_json::from_value(p.constraint)
+                .map_err(|e| OpError::InvalidParams { op: "sketch.add_constraint".into(), message: e.to_string() })?;
+            let is_dim = constraint_dimension(&c).is_some();
+            edit(s, &p.sketch, "Add constraint", |sk_, props| {
+                let id = sk_.add_constraint(c).map_err(sk)?;
+                if let Some(v) = &p.value {
+                    if !is_dim {
+                        return Err(OpError::Failed("`value` is only valid for dimensional constraints".into()));
+                    }
+                    props.push((format!("dim_{}", id.0), dim_value(v)));
+                }
+                Ok(ConstraintAdded { constraint: id.0 })
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "sketch.set_dimension",
+        "Drive a dimension",
+        "Sets the driving expression of a dimensional constraint.",
+        Risk::Write,
+        vec![(
+            "Width from a parameter",
+            json!({"sketch": "Profile", "constraint": 4, "value": "width * 2"}),
+        )],
+        |s, p: DimParams| {
+            edit(s, &p.sketch, "Set dimension", |sk_, props| {
+                let c = sk_
+                    .constraint(ConstraintId(p.constraint))
+                    .ok_or_else(|| OpError::Failed(format!("no constraint {}", p.constraint)))?;
+                if constraint_dimension(c).is_none() {
+                    return Err(OpError::Failed("not a dimensional constraint".into()));
+                }
+                props.push((format!("dim_{}", p.constraint), dim_value(&p.value)));
+                Ok(())
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "sketch.rectangle",
+        "Add a constrained rectangle",
+        "Adds a rectangle made of 4 lines with coincident corners, horizontal/vertical \
+         constraints and driven width/height dimensions (expressions).",
+        Risk::Write,
+        vec![(
+            "Parametric plate",
+            json!({"sketch": "Profile", "width": "width", "height": "40 mm"}),
+        )],
+        |s, p: RectParams| {
+            let (x0, y0) = (length(&p.corner[0])?, length(&p.corner[1])?);
+            edit(s, &p.sketch, "Add rectangle", |sk_, props| {
+                // Rough initial size; the solver applies the driving dimensions.
+                let (w, h) = (10.0, 10.0);
+                let pts = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)];
+                let mut lines = Vec::new();
+                let mut ends: Vec<(PointId, PointId)> = Vec::new();
+                for i in 0..4 {
+                    let (a, b) = (pts[i], pts[(i + 1) % 4]);
+                    let l = sk_.add_line_xy(Point2::new(a.0, a.1), Point2::new(b.0, b.1));
+                    ends.push(sk_.line_points(l).map_err(sk)?);
+                    lines.push(l);
+                }
+                for i in 0..4 {
+                    let (_, end) = ends[i];
+                    let (next_start, _) = ends[(i + 1) % 4];
+                    sk_.add_constraint(Constraint::Coincident {
+                        a: end,
+                        b: next_start,
+                    })
+                    .map_err(sk)?;
+                }
+                sk_.add_constraint(Constraint::Horizontal { line: lines[0] })
+                    .map_err(sk)?;
+                sk_.add_constraint(Constraint::Horizontal { line: lines[2] })
+                    .map_err(sk)?;
+                sk_.add_constraint(Constraint::Vertical { line: lines[1] })
+                    .map_err(sk)?;
+                sk_.add_constraint(Constraint::Vertical { line: lines[3] })
+                    .map_err(sk)?;
+                let (c0, c1) = ends[0];
+                let (_, c2) = ends[1];
+                let wd = sk_
+                    .add_constraint(Constraint::HorizontalDistance {
+                        a: c0,
+                        b: c1,
+                        value: w,
+                    })
+                    .map_err(sk)?;
+                let hd = sk_
+                    .add_constraint(Constraint::VerticalDistance {
+                        a: c1,
+                        b: c2,
+                        value: h,
+                    })
+                    .map_err(sk)?;
+                if p.fix_corner {
+                    sk_.add_constraint(Constraint::Fixed {
+                        point: c0,
+                        at: Point2::new(x0, y0),
+                    })
+                    .map_err(sk)?;
+                }
+                props.push((format!("dim_{}", wd.0), dim_value(&p.width)));
+                props.push((format!("dim_{}", hd.0), dim_value(&p.height)));
+                Ok(RectIds {
+                    lines: lines.iter().map(|l| l.0.0).collect(),
+                    corners: ends.iter().map(|e| e.0.0.0).collect(),
+                    dimensions: vec![wd.0, hd.0],
+                })
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "sketch.status",
+        "Sketch status",
+        "Solves the sketch with the current dimension values and returns its status \
+         (fully/under/over-constrained, DOF), entities with solved coordinates and constraints.",
+        Risk::Read,
+        vec![("Status", json!({"sketch": "Profile"}))],
+        |s, p: SketchParam| {
+            s.doc.recompute(&s.features);
+            let (id, _) = sketch_obj(s, &p.sketch)?;
+            if let gustave_document::ObjectState::Error(m) = s.doc.state(id) {
+                return Err(OpError::Failed(m));
+            }
+            let out = s
+                .doc
+                .outputs(id)
+                .ok_or_else(|| OpError::Failed("not evaluated".into()))?;
+            let solved: Sketch = match out.get("solved") {
+                Some(Value::Json(j)) => {
+                    serde_json::from_value(j.clone()).map_err(|e| OpError::Failed(e.to_string()))?
+                }
+                _ => return Err(OpError::Failed("no solution".into())),
+            };
+            let entities = solved
+                .entities()
+                .map(|(eid, e)| {
+                    let mut v = serde_json::to_value(e).unwrap_or_default();
+                    if let Ok(pt) = solved.point(PointId(eid)) {
+                        v["at"] = json!([pt.x, pt.y]);
+                    }
+                    json!({"id": eid.0, "entity": v})
+                })
+                .collect();
+            let constraints = solved
+                .constraints()
+                .map(|(cid, c)| json!({"id": cid.0, "constraint": c}))
+                .collect();
+            let text = |k: &str| {
+                out.get(k).map(|v| match v {
+                    Value::Text(t) => t.clone(),
+                    o => o.to_string(),
+                })
+            };
+            Ok(Status {
+                status: text("status").unwrap_or_default(),
+                dof: match out.get("dof") {
+                    Some(Value::Int(i)) => *i as usize,
+                    _ => 0,
+                },
+                converged: matches!(out.get("converged"), Some(Value::Bool(true))),
+                entities,
+                constraints,
+            })
+        },
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gustave_api::ExecOptions;
+
+    fn run(s: &mut Session, r: &Registry, op: &str, p: serde_json::Value) -> serde_json::Value {
+        let res = r
+            .execute(s, op, p, ExecOptions::default())
+            .unwrap_or_else(|e| panic!("{op}: {e}"));
+        assert!(res.errors.is_empty(), "{op}: {:?}", res.errors);
+        res.result
+    }
+
+    #[test]
+    fn parametric_rectangle_follows_parameters() {
+        let r = crate::full_registry();
+        let mut s = crate::session(gustave_document::Document::new("t"), "test");
+        run(
+            &mut s,
+            &r,
+            "core.parameter.set",
+            json!({"name": "width", "value": "80 mm"}),
+        );
+        run(&mut s, &r, "sketch.create", json!({"name": "Profile"}));
+        let ids = run(
+            &mut s,
+            &r,
+            "sketch.rectangle",
+            json!({"sketch": "Profile", "width": "width", "height": "width / 4"}),
+        );
+        let st = run(&mut s, &r, "sketch.status", json!({"sketch": "Profile"}));
+        assert_eq!(st["status"], "fully constrained", "{st}");
+        let corner = |st: &serde_json::Value, id: u64| -> (f64, f64) {
+            let e = st["entities"]
+                .as_array()
+                .expect("entities")
+                .iter()
+                .find(|e| e["id"] == id)
+                .expect("point");
+            (
+                e["entity"]["at"][0].as_f64().expect("x"),
+                e["entity"]["at"][1].as_f64().expect("y"),
+            )
+        };
+        let c2 = ids["corners"][2].as_u64().expect("id");
+        let (x, y) = corner(&st, c2);
+        assert!(
+            (x - 80.0).abs() < 1e-6 && (y - 20.0).abs() < 1e-6,
+            "({x}, {y})"
+        );
+
+        // Change the parameter: the sketch follows.
+        run(
+            &mut s,
+            &r,
+            "core.parameter.set",
+            json!({"name": "width", "value": "120 mm"}),
+        );
+        let st = run(&mut s, &r, "sketch.status", json!({"sketch": "Profile"}));
+        let (x, y) = corner(&st, c2);
+        assert!(
+            (x - 120.0).abs() < 1e-6 && (y - 30.0).abs() < 1e-6,
+            "({x}, {y})"
+        );
+
+        // Dimensions are visible in expressions: Profile.dim_N.
+        let dim = ids["dimensions"][0].as_u64().expect("dim");
+        let res = r
+            .execute(
+                &mut s,
+                "core.expr.evaluate",
+                json!({"expression": format!("Profile.dim_{dim} / 2")}),
+                ExecOptions::default(),
+            )
+            .expect("eval");
+        assert_eq!(res.result["value"], "60 mm");
+    }
+
+    #[test]
+    fn wrong_units_and_conflicts_are_errors() {
+        let r = crate::full_registry();
+        let mut s = crate::session(gustave_document::Document::new("t"), "test");
+        run(&mut s, &r, "sketch.create", json!({"name": "S"}));
+        let res = r
+            .execute(
+                &mut s,
+                "sketch.rectangle",
+                json!({"sketch": "S", "width": "30 deg", "height": "10 mm"}),
+                ExecOptions::default(),
+            )
+            .expect("op runs");
+        assert!(res.errors[0].1.contains("expected mm"), "{:?}", res.errors);
+        let res = r
+            .execute(&mut s, "core.check", json!({}), ExecOptions::default())
+            .expect("check");
+        assert_eq!(res.result["ok"], false);
+        assert!(
+            res.result["errors"][0][1]
+                .as_str()
+                .expect("msg")
+                .contains("expected")
+        );
+
+        let mut s = crate::session(gustave_document::Document::new("t"), "test");
+        run(&mut s, &r, "sketch.create", json!({"name": "S"}));
+        let ids = run(
+            &mut s,
+            &r,
+            "sketch.rectangle",
+            json!({"sketch": "S", "width": "30 mm", "height": "10 mm"}),
+        );
+        let line = ids["lines"][0].as_u64().expect("line");
+        // Vertical on a horizontal line conflicts.
+        let res = r
+            .execute(
+                &mut s,
+                "sketch.add_constraint",
+                json!({"sketch": "S", "constraint": {"Vertical": {"line": line}}}),
+                ExecOptions::default(),
+            )
+            .expect("op runs");
+        assert!(!res.errors.is_empty(), "conflict must be reported");
+    }
+
+    #[test]
+    fn line_and_driven_distance() {
+        let r = crate::full_registry();
+        let mut s = crate::session(gustave_document::Document::new("t"), "test");
+        run(&mut s, &r, "sketch.create", json!({"name": "S"}));
+        let l = run(
+            &mut s,
+            &r,
+            "sketch.add_line",
+            json!({"sketch": "S", "start": [0, 0], "end": ["1 in", 0]}),
+        );
+        let (a, b) = (l["points"][0].clone(), l["points"][1].clone());
+        run(
+            &mut s,
+            &r,
+            "sketch.add_constraint",
+            json!({"sketch": "S", "constraint": {"Fixed": {"point": a, "at": {"x": 0.0, "y": 0.0}}}}),
+        );
+        let c = run(
+            &mut s,
+            &r,
+            "sketch.add_constraint",
+            json!({"sketch": "S", "constraint": {"Distance": {"a": a, "b": b, "value": 1.0}}, "value": "42 mm"}),
+        );
+        let st = run(&mut s, &r, "sketch.status", json!({"sketch": "S"}));
+        assert!(
+            st["status"]
+                .as_str()
+                .expect("status")
+                .starts_with("under-constrained"),
+            "{st}"
+        );
+        run(
+            &mut s,
+            &r,
+            "sketch.set_dimension",
+            json!({"sketch": "S", "constraint": c["constraint"], "value": "50 mm"}),
+        );
+        let res = r
+            .execute(
+                &mut s,
+                "core.expr.evaluate",
+                json!({"expression": format!("S.dim_{}", c["constraint"])}),
+                ExecOptions::default(),
+            )
+            .expect("eval");
+        assert_eq!(res.result["value"], "50 mm");
+    }
+}

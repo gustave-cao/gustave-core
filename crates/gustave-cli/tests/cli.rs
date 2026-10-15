@@ -326,3 +326,50 @@ fn git_merge_driver_on_project_folder() {
     );
     ok(&["check", "-d", p(&doc)]);
 }
+
+#[test]
+fn parametric_sketch_from_the_command_line() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let doc = dir.path().join("plate.gustaveproj");
+    ok(&["new", p(&doc)]);
+    ok(&[
+        "run",
+        "core.parameter.set",
+        "-d",
+        p(&doc),
+        "-p",
+        r#"{"name":"width","value":"80 mm"}"#,
+    ]);
+    ok(&[
+        "run",
+        "sketch.create",
+        "-d",
+        p(&doc),
+        "-p",
+        r#"{"name":"Profile"}"#,
+    ]);
+    ok(&[
+        "run",
+        "sketch.rectangle",
+        "-d",
+        p(&doc),
+        "-p",
+        r#"{"sketch":"Profile","width":"width","height":"width / 2"}"#,
+    ]);
+    let st = ok(&[
+        "--json",
+        "run",
+        "sketch.status",
+        "-d",
+        p(&doc),
+        "-p",
+        r#"{"sketch":"Profile"}"#,
+    ]);
+    assert!(st.contains("fully constrained"), "{st}");
+    ok(&["check", "-d", p(&doc)]);
+    // The sketch object is a readable TOML file in the project folder.
+    let objects: Vec<_> = std::fs::read_dir(doc.join("objects"))
+        .expect("dir")
+        .collect();
+    assert_eq!(objects.len(), 2);
+}

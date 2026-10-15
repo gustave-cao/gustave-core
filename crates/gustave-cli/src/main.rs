@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use gustave_api::{ExecOptions, OpError, Policy, Session, default_registry};
+use gustave_api::{ExecOptions, OpError, Policy};
 use gustave_document::Document;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -223,7 +223,7 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    let registry = default_registry();
+    let registry = gustave_features::full_registry();
     match cli.command {
         Command::Ops { cmd: OpsCmd::List } => {
             if cli.json {
@@ -287,7 +287,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let params: serde_json::Value =
                 serde_json::from_str(&params).context("--params must be valid JSON")?;
-            let mut session = Session::new(load(&doc)?, "cli");
+            let mut session = gustave_features::session(load(&doc)?, "cli");
             let risk = registry.spec(&op).map(|s| s.risk);
             match registry.execute(
                 &mut session,
@@ -328,7 +328,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Summary { doc, markdown } => {
             let mut d = load(&doc)?;
-            d.recompute(&gustave_document::FeatureRegistry::default());
+            d.recompute(&gustave_features::full_features());
             if markdown {
                 print!("{}", gustave_api::summary_markdown(&d));
             } else {
@@ -336,7 +336,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Command::Check { doc } => {
-            let mut session = Session::new(load(&doc)?, "cli").with_policy(Policy::READ_ONLY);
+            let mut session =
+                gustave_features::session(load(&doc)?, "cli").with_policy(Policy::READ_ONLY);
             let res = registry.execute(
                 &mut session,
                 "core.check",
@@ -372,7 +373,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 Some(p) => load(&p)?,
                 None => Document::new("scratch"),
             };
-            let mut session = Session::new(d, "cli").with_policy(Policy::READ_ONLY);
+            let mut session = gustave_features::session(d, "cli").with_policy(Policy::READ_ONLY);
             let res = registry.execute(
                 &mut session,
                 "core.expr.evaluate",
@@ -454,7 +455,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 Document::new("untitled")
             };
-            let session = Session::new(d, "mcp").with_policy(profile.policy());
+            let session = gustave_features::session(d, "mcp").with_policy(profile.policy());
             let path = doc.clone();
             let persist: gustave_mcp::PersistFn =
                 Box::new(move |d: &Document| save(d, &path).map_err(|e| e.to_string()));

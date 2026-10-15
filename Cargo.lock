@@ -329,6 +329,7 @@ dependencies = [
  "clap",
  "gustave-api",
  "gustave-document",
+ "gustave-features",
  "gustave-mcp",
  "gustave-storage",
  "gustave-vcs",
@@ -359,6 +360,20 @@ dependencies = [
  "gustave-units",
  "proptest",
  "thiserror",
+]
+
+[[package]]
+name = "gustave-features"
+version = "0.1.0"
+dependencies = [
+ "gustave-api",
+ "gustave-document",
+ "gustave-math",
+ "gustave-sketch",
+ "gustave-units",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
