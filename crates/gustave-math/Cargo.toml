@@ -1,0 +1,19 @@
+[package]
+name = "gustave-math"
+description = "Core math types for the Gustave CAD suite: vectors, points, transforms, bounding boxes, tolerances and robust predicates."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+approx = { workspace = true }
+
+[lints]
+workspace = true

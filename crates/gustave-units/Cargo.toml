@@ -1,0 +1,20 @@
+[package]
+name = "gustave-units"
+description = "Dimensioned quantities, unit parsing and formatting for the Gustave CAD suite."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+approx = { workspace = true }
+
+[lints]
+workspace = true

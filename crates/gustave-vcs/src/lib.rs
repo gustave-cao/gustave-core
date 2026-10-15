@@ -1,0 +1,15 @@
+//! Git-friendly representation of Gustave documents (ADR-0007).
+//!
+//! - [`project`]: the `.gustaveproj/` folder format (one canonical TOML file per object,
+//!   diff-friendly: one property per line, stable ordering).
+//! - [`diff`]: semantic differences between two documents.
+//! - [`merge`]: three-way semantic merge with structured conflicts.
+
+pub mod diff;
+pub mod merge;
+pub mod project;
+mod toml_emit;
+
+pub use diff::{DiffEntry, diff};
+pub use merge::{Conflict, MergeOutcome, merge3};
+pub use project::{ProjectError, read_project, write_project};

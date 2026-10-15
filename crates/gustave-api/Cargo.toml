@@ -1,0 +1,22 @@
+[package]
+name = "gustave-api"
+description = "Operation registry of the Gustave CAD suite: typed operations (JSON Schema), risk levels, permissions, dry-run and audit — the single source for GUI, CLI, Python, MCP and AI (ADR-0009)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+gustave-document = { workspace = true }
+gustave-units = { workspace = true }
+gustave-expr = { workspace = true }
+gustave-vcs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,30 @@
+[package]
+name = "gustave-cli"
+description = "The `gustave` command-line tool: run operations, inspect, check, diff, merge and serve MCP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "gustave"
+path = "src/main.rs"
+
+[dependencies]
+gustave-api = { workspace = true }
+gustave-document = { workspace = true }
+gustave-storage = { workspace = true }
+gustave-vcs = { workspace = true }
+gustave-mcp = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

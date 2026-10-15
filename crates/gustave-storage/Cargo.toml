@@ -1,0 +1,25 @@
+[package]
+name = "gustave-storage"
+description = "SQLite container for .gustave documents (atomic saves, content-addressed blobs)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+gustave-document = { workspace = true }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+blake3 = { workspace = true }
+uuid = { workspace = true }
+indexmap = { workspace = true }
+
+[dev-dependencies]
+gustave-units = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

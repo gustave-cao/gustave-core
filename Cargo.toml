@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/gustave-cad/gustave-core"
+authors = ["Gustave contributors"]
+
+[workspace.dependencies]
+gustave-math = { path = "crates/gustave-math", version = "0.1" }
+gustave-units = { path = "crates/gustave-units", version = "0.1" }
+gustave-expr = { path = "crates/gustave-expr", version = "0.1" }
+gustave-sketch = { path = "crates/gustave-sketch", version = "0.1" }
+gustave-geom = { path = "crates/gustave-geom", version = "0.1" }
+gustave-document = { path = "crates/gustave-document", version = "0.1" }
+gustave-storage = { path = "crates/gustave-storage", version = "0.1" }
+gustave-vcs = { path = "crates/gustave-vcs", version = "0.1" }
+gustave-api = { path = "crates/gustave-api", version = "0.1" }
+gustave-mcp = { path = "crates/gustave-mcp", version = "0.1" }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+uuid = { version = "1", features = ["v7", "serde"] }
+blake3 = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+schemars = "0.8"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+proptest = "1"
+approx = "0.5"
+indexmap = { version = "2", features = ["serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"

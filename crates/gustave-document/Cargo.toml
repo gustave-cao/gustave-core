@@ -1,0 +1,24 @@
+[package]
+name = "gustave-document"
+description = "Document model of the Gustave CAD suite: object graph, typed properties, transactions, undo/redo and incremental recompute."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+gustave-units = { workspace = true }
+gustave-expr = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+indexmap = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

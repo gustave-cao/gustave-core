@@ -1,0 +1,538 @@
+//! Core operations (`core.*`), available in every application.
+
+use crate::summary::{DocumentSummary, document_summary, summary_markdown};
+use crate::{OpError, Registry, Risk, Session, TypedOp};
+use gustave_document::{DocError, Object, ObjectId, ObjectState, Value};
+use gustave_units::Quantity;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+fn find(s: &Session, name_or_id: &str) -> Result<ObjectId, OpError> {
+    Ok(s.doc.resolve(name_or_id)?.id)
+}
+
+/// Converts a JSON value given by a caller into a document value. Strings starting with `=`
+/// are expressions; other strings that parse as quantities with a unit become quantities.
+fn value_from_json(v: &serde_json::Value) -> Result<Value, OpError> {
+    if let serde_json::Value::String(s) = v {
+        if let Some(e) = s.strip_prefix('=') {
+            return Ok(Value::Expr(e.trim().to_string()));
+        }
+        if let Ok(q) = s.parse::<Quantity>() {
+            if !q.dimension().is_none() {
+                return Ok(Value::Quantity(q));
+            }
+        }
+    }
+    Value::from_json(v).map_err(OpError::Failed)
+}
+
+fn origin(s: &Session) -> String {
+    s.origin.clone()
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct Empty {}
+
+#[derive(Deserialize, JsonSchema)]
+struct SummaryParams {
+    /// `json` (default) or `markdown`.
+    #[serde(default)]
+    format: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+enum SummaryResult {
+    Json(DocumentSummary),
+    Markdown { markdown: String },
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CreateParams {
+    /// Object kind, e.g. `core.parameter`, `design.box`.
+    kind: String,
+    /// Unique name (identifier). Generated from the kind when omitted.
+    #[serde(default)]
+    name: Option<String>,
+    /// Properties. Strings starting with `=` are expressions (`"= width / 2"`); strings
+    /// like `"12 mm"` become quantities; `{"ref": "<name or id>"}` references an object.
+    #[serde(default)]
+    props: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct CreatedResult {
+    /// Id of the new object.
+    id: String,
+    /// Name of the new object.
+    name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ObjectParam {
+    /// Object name or id.
+    object: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RenameParams {
+    /// Object name or id.
+    object: String,
+    /// New name.
+    name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SetPropParams {
+    /// Object name or id.
+    object: String,
+    /// Property key.
+    key: String,
+    /// New value (same conventions as `core.object.create` props).
+    value: serde_json::Value,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RemovePropParams {
+    /// Object name or id.
+    object: String,
+    /// Property key.
+    key: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SuppressParams {
+    /// Object name or id.
+    object: String,
+    /// `true` to suppress.
+    suppressed: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ParamSetParams {
+    /// Parameter name.
+    name: String,
+    /// Expression, e.g. `"80 mm"` or `"width / 2 + 3 mm"`.
+    value: String,
+    /// Expected unit (dimension check), e.g. `"mm"` or `"deg"`.
+    #[serde(default)]
+    unit: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ObjectDetails {
+    id: String,
+    name: String,
+    kind: String,
+    state: String,
+    message: Option<String>,
+    suppressed: bool,
+    props: BTreeMap<String, String>,
+    outputs: BTreeMap<String, String>,
+    used_by: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ListParams {
+    /// Only objects of this kind.
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ListEntry {
+    name: String,
+    kind: String,
+    id: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct CheckResult {
+    /// `true` when no object is in error.
+    ok: bool,
+    /// Objects in error.
+    errors: Vec<(String, String)>,
+    /// Rebuild profile: slowest objects first `(name, microseconds)`.
+    slowest: Vec<(String, u128)>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct EvalParams {
+    /// Expression evaluated in the document context, e.g. `"width * 2"`.
+    expression: String,
+    /// Unit for the result (default: the natural unit of the dimension).
+    #[serde(default)]
+    unit: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct EvalResult {
+    /// Formatted value.
+    value: String,
+    /// Dimension in base units.
+    dimension: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ConvertParams {
+    /// Quantity, e.g. `"1 in"`.
+    value: String,
+    /// Target unit, e.g. `"mm"`.
+    to: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ConvertResult {
+    /// Numeric value in the target unit.
+    value: f64,
+    /// Formatted.
+    text: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct HistoryResult {
+    /// Label of the transaction undone/redone.
+    label: String,
+}
+
+fn tx<R>(
+    s: &mut Session,
+    label: String,
+    f: impl FnOnce(&mut gustave_document::Transaction<'_>) -> Result<R, DocError>,
+) -> Result<R, OpError> {
+    let o = origin(s);
+    Ok(s.doc.transact(label, o, f)?)
+}
+
+/// Registers the `core.*` operations.
+pub fn register_core(r: &mut Registry) {
+    r.register(TypedOp::new(
+        "core.document.summary",
+        "Summarize the document",
+        "Returns a structured overview: parameters with evaluated values, objects with their \
+         state and the list of errors. Use it first to understand a document.",
+        Risk::Read,
+        vec![("Markdown summary", json!({"format": "markdown"}))],
+        |s, p: SummaryParams| {
+            s.doc.recompute(&s.features);
+            Ok(match p.format.as_deref() {
+                Some("markdown") => SummaryResult::Markdown {
+                    markdown: summary_markdown(&s.doc),
+                },
+                Some("json") | None => SummaryResult::Json(document_summary(&s.doc)),
+                Some(other) => {
+                    return Err(OpError::Failed(format!("unknown format `{other}`")));
+                }
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.object.create",
+        "Create an object",
+        "Creates an object of the given kind with properties. Property conventions: strings \
+         starting with `=` are expressions (`\"= width / 2\"`), strings with a unit are \
+         quantities (`\"12 mm\"`), `{\"ref\": \"Name\"}` references another object.",
+        Risk::Write,
+        vec![(
+            "Box driven by a parameter",
+            json!({"kind": "design.box", "name": "Box1", "props": {"width": "= width", "height": "10 mm"}}),
+        )],
+        |s, p: CreateParams| {
+            let name = match p.name {
+                Some(n) => n,
+                None => {
+                    let base = p.kind.rsplit('.').next().unwrap_or("Object");
+                    let mut prefix: Vec<char> = base.chars().collect();
+                    if let Some(c) = prefix.first_mut() {
+                        *c = c.to_ascii_uppercase();
+                    }
+                    s.doc.unique_name(&prefix.into_iter().collect::<String>())
+                }
+            };
+            let mut obj = Object::new(p.kind, name);
+            for (k, v) in p.props {
+                let v = match &v {
+                    serde_json::Value::Object(m) if m.len() == 1 && m.contains_key("ref") => {
+                        let target = m["ref"].as_str().unwrap_or_default();
+                        Value::Ref(find(s, target)?)
+                    }
+                    _ => value_from_json(&v)?,
+                };
+                obj.props.insert(k, v);
+            }
+            let name = obj.name.clone();
+            let id = tx(s, format!("Create {name}"), |t| t.add(obj))?;
+            Ok(CreatedResult { id: id.to_string(), name })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.object.delete",
+        "Delete an object",
+        "Deletes an object. Fails if other objects depend on it (the error lists them).",
+        Risk::Destructive,
+        vec![("Delete Box1", json!({"object": "Box1"}))],
+        |s, p: ObjectParam| {
+            let id = find(s, &p.object)?;
+            tx(s, format!("Delete {}", p.object), |t| {
+                t.remove(id).map(|_| ())
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.object.rename",
+        "Rename an object",
+        "Renames an object; expressions referencing the old name are rewritten.",
+        Risk::Write,
+        vec![("Rename", json!({"object": "d1", "name": "width"}))],
+        |s, p: RenameParams| {
+            let id = find(s, &p.object)?;
+            tx(s, format!("Rename {} to {}", p.object, p.name), |t| {
+                t.rename(id, &p.name)
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.object.get",
+        "Get an object",
+        "Returns an object's properties, evaluated outputs, state and dependants.",
+        Risk::Read,
+        vec![("Inspect", json!({"object": "Box1"}))],
+        |s, p: ObjectParam| {
+            s.doc.recompute(&s.features);
+            let id = find(s, &p.object)?;
+            let o = s.doc.get(id).ok_or(DocError::NotFound(id))?;
+            let (state, message) = match s.doc.state(id) {
+                ObjectState::Ok => ("ok", None),
+                ObjectState::Dirty => ("dirty", None),
+                ObjectState::Error(m) => ("error", Some(m)),
+                ObjectState::Blocked(m) => ("blocked", Some(m)),
+            };
+            Ok(ObjectDetails {
+                id: id.to_string(),
+                name: o.name.clone(),
+                kind: o.kind.clone(),
+                state: state.into(),
+                message,
+                suppressed: o.suppressed,
+                props: o
+                    .props
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.to_string()))
+                    .collect(),
+                outputs: s
+                    .doc
+                    .outputs(id)
+                    .map(|out| {
+                        out.iter()
+                            .map(|(k, v)| (k.clone(), v.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                used_by: s
+                    .doc
+                    .dependants(id)
+                    .iter()
+                    .filter_map(|d| s.doc.get(*d).map(|o| o.name.clone()))
+                    .collect(),
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.object.list",
+        "List objects",
+        "Lists objects in document order, optionally filtered by kind.",
+        Risk::Read,
+        vec![("All parameters", json!({"kind": "core.parameter"}))],
+        |s, p: ListParams| {
+            Ok(s.doc
+                .objects()
+                .filter(|o| p.kind.as_ref().is_none_or(|k| &o.kind == k))
+                .map(|o| ListEntry {
+                    name: o.name.clone(),
+                    kind: o.kind.clone(),
+                    id: o.id.to_string(),
+                })
+                .collect::<Vec<_>>())
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.property.set",
+        "Set a property",
+        "Sets a property value (same conventions as `core.object.create`).",
+        Risk::Write,
+        vec![(
+            "Drive a property by an expression",
+            json!({"object": "Box1", "key": "width", "value": "= width * 2"}),
+        )],
+        |s, p: SetPropParams| {
+            let id = find(s, &p.object)?;
+            let v = value_from_json(&p.value)?;
+            tx(s, format!("Set {}.{}", p.object, p.key), |t| {
+                t.set(id, &p.key, Some(v))
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.property.remove",
+        "Remove a property",
+        "Removes a property from an object.",
+        Risk::Write,
+        vec![("Remove a note", json!({"object": "Box1", "key": "note"}))],
+        |s, p: RemovePropParams| {
+            let id = find(s, &p.object)?;
+            tx(s, format!("Remove {}.{}", p.object, p.key), |t| {
+                t.set(id, &p.key, None)
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.object.suppress",
+        "Suppress or unsuppress",
+        "Suppressed objects are kept but not evaluated.",
+        Risk::Write,
+        vec![("Suppress", json!({"object": "Fillet1", "suppressed": true}))],
+        |s, p: SuppressParams| {
+            let id = find(s, &p.object)?;
+            tx(s, format!("Suppress {}", p.object), |t| {
+                t.set_suppressed(id, p.suppressed)
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.parameter.set",
+        "Create or update a parameter",
+        "Creates the parameter if needed, then sets its expression. Use `unit` to enforce a \
+         dimension (e.g. `mm`, `deg`).",
+        Risk::Write,
+        vec![
+            (
+                "Length parameter",
+                json!({"name": "width", "value": "80 mm", "unit": "mm"}),
+            ),
+            (
+                "Derived parameter",
+                json!({"name": "half", "value": "width / 2"}),
+            ),
+        ],
+        |s, p: ParamSetParams| {
+            let existing = s.doc.by_name(&p.name).map(|o| o.id);
+            let label = format!("Set parameter {}", p.name);
+            tx(s, label, |t| {
+                let id = match existing {
+                    Some(id) => id,
+                    None => t.add(Object::new("core.parameter", p.name.clone()))?,
+                };
+                t.set(id, "value", Some(Value::Expr(p.value.clone())))?;
+                t.set(id, "unit", p.unit.clone().map(Value::Text))
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.check",
+        "Recompute and check",
+        "Recomputes the document and reports errors plus the slowest objects (rebuild \
+         profiler). `ok` is false if any object is in error.",
+        Risk::Read,
+        vec![("Check", json!({}))],
+        |s, _: Empty| {
+            s.doc.mark_all_dirty();
+            let mut report = s.doc.recompute(&s.features);
+            report.timings_us.sort_by_key(|t| std::cmp::Reverse(t.1));
+            report.timings_us.truncate(10);
+            Ok(CheckResult {
+                ok: report.errors.is_empty(),
+                errors: report.errors,
+                slowest: report.timings_us,
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.expr.evaluate",
+        "Evaluate an expression",
+        "Evaluates an expression in the document context without modifying anything.",
+        Risk::Read,
+        vec![(
+            "Compute",
+            json!({"expression": "width * 2 + 5 mm", "unit": "mm"}),
+        )],
+        |s, p: EvalParams| {
+            s.doc.recompute(&s.features);
+            let q = gustave_document::EvalContext::evaluate_in(&s.doc, &p.expression)
+                .map_err(OpError::Failed)?;
+            let value = match &p.unit {
+                Some(u) => q
+                    .format_in(u, 6)
+                    .map_err(|e| OpError::Failed(e.to_string()))?,
+                None => q.to_string(),
+            };
+            Ok(EvalResult {
+                value,
+                dimension: q.dimension().to_string(),
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.units.convert",
+        "Convert units",
+        "Converts a quantity to another unit of the same dimension.",
+        Risk::Read,
+        vec![(
+            "Inches to millimetres",
+            json!({"value": "1 in", "to": "mm"}),
+        )],
+        |_, p: ConvertParams| {
+            let q: Quantity = p
+                .value
+                .parse()
+                .map_err(|e: gustave_units::UnitError| OpError::Failed(e.to_string()))?;
+            let v = q
+                .value_in(&p.to)
+                .map_err(|e| OpError::Failed(e.to_string()))?;
+            Ok(ConvertResult {
+                value: v,
+                text: format!("{v} {}", p.to),
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.history.undo",
+        "Undo",
+        "Undoes the last transaction.",
+        Risk::Write,
+        vec![("Undo", json!({}))],
+        |s, _: Empty| {
+            Ok(HistoryResult {
+                label: s.doc.undo()?,
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.history.redo",
+        "Redo",
+        "Redoes the last undone transaction.",
+        Risk::Write,
+        vec![("Redo", json!({}))],
+        |s, _: Empty| {
+            Ok(HistoryResult {
+                label: s.doc.redo()?,
+            })
+        },
+    ));
+}
