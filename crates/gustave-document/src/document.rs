@@ -235,8 +235,8 @@ impl Document {
                 for v in o.props.values() {
                     deps.extend(v.referenced_ids());
                     if let Value::Expr(src) = v {
-                        for path in expr_references(src) {
-                            let head = path.split('.').next().unwrap_or(&path);
+                        for path in expr_references(src).iter() {
+                            let head = path.split('.').next().unwrap_or(path);
                             if let Some(id) = by_name.get(head) {
                                 deps.push(*id);
                             }
@@ -301,15 +301,31 @@ impl Document {
 
     /// Marks an object and everything downstream as needing recompute.
     pub fn mark_dirty(&mut self, id: ObjectId) {
-        let deps = self.dependency_map();
+        if !self.objects.contains_key(&id) {
+            return;
+        }
+        // Fast path: nothing evaluated yet downstream (e.g. while building a document).
         let mut stack = vec![id];
         let mut seen = HashSet::new();
+        let mut deps: Option<IndexMap<ObjectId, Vec<ObjectId>>> = None;
         while let Some(cur) = stack.pop() {
             if !seen.insert(cur) {
                 continue;
             }
+            let was_clean = matches!(
+                self.states.get(&cur),
+                Some(ObjectState::Ok | ObjectState::Error(_) | ObjectState::Blocked(_))
+            );
             self.states.insert(cur, ObjectState::Dirty);
-            for (o, ins) in &deps {
+            if cur != id && !was_clean {
+                // Already dirty: its dependants are dirty too.
+                continue;
+            }
+            if self.states.values().all(|s| *s == ObjectState::Dirty) {
+                continue;
+            }
+            let map = deps.get_or_insert_with(|| self.dependency_map());
+            for (o, ins) in map.iter() {
                 if ins.contains(&cur) {
                     stack.push(*o);
                 }
@@ -327,11 +343,27 @@ impl Document {
 }
 
 /// References used by an expression; unparsable expressions have none (their error is
-/// reported at recompute).
-pub(crate) fn expr_references(src: &str) -> Vec<String> {
-    gustave_expr::parse(src)
-        .map(|e| e.references().into_iter().collect())
-        .unwrap_or_default()
+/// reported at recompute). Results are memoized: documents re-evaluate the same sources
+/// many times when building dependency maps.
+pub(crate) fn expr_references(src: &str) -> std::sync::Arc<Vec<String>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Vec<String>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().ok().and_then(|c| c.get(src).cloned()) {
+        return hit;
+    }
+    let refs: Arc<Vec<String>> = Arc::new(
+        gustave_expr::parse(src)
+            .map(|e| e.references().into_iter().collect())
+            .unwrap_or_default(),
+    );
+    if let Ok(mut c) = cache.lock() {
+        if c.len() > 100_000 {
+            c.clear();
+        }
+        c.insert(src.to_string(), refs.clone());
+    }
+    refs
 }
 
 impl Transaction<'_> {

@@ -2,7 +2,7 @@ use crate::feature::evaluate_generic;
 use crate::{Document, EvalContext, FeatureRegistry, ObjectId, ObjectState};
 use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 /// Result of a recompute pass.
