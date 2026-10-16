@@ -76,20 +76,37 @@ pub(crate) fn inline(v: &J) -> Option<String> {
     })
 }
 
-/// Like [`inline`], but spreads arrays holding tables or arrays over several lines, one
-/// element per line, so that a diff shows which element changed.
-pub(crate) fn multiline(v: &J) -> Option<String> {
+/// Above this length, a list holding tables or lists is written one element per line.
+const LONG_LIST: usize = 100;
+
+fn long_list(v: &J) -> bool {
+    matches!(v, J::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()))
+        && inline(v).is_some_and(|t| t.len() > LONG_LIST)
+}
+
+/// Whether [`multiline`] spreads this structured value (itself or one of its entries).
+pub(crate) fn spreads(v: &J) -> bool {
     match v {
-        J::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()) => {
-            let mut s = String::from("[\n");
-            for i in items.iter().filter_map(inline) {
-                s.push_str(&format!("  {i},\n"));
-            }
-            s.push(']');
-            Some(s)
-        }
-        _ => inline(v),
+        J::Object(map) => map.values().any(long_list),
+        _ => long_list(v),
     }
+}
+
+/// Like [`inline`], but writes a long list holding tables or lists one element per line,
+/// so that a diff shows which element changed.
+pub(crate) fn multiline(v: &J) -> Option<String> {
+    let J::Array(items) = v else {
+        return inline(v);
+    };
+    if !long_list(v) {
+        return inline(v);
+    }
+    let mut s = String::from("[\n");
+    for i in items.iter().filter_map(inline) {
+        s.push_str(&format!("  {i},\n"));
+    }
+    s.push(']');
+    Some(s)
 }
 
 /// Converts a parsed TOML value back to JSON.

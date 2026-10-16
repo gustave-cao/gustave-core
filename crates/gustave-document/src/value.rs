@@ -246,7 +246,7 @@ mod tests {
     fn structured_data_native_and_legacy_forms() {
         let native = Value::Json(serde_json::json!({"points": [[0, 0], [1.5, 2]]}));
         assert_eq!(
-            serde_json::to_string(&native).unwrap(),
+            serde_json::to_string(&native).expect("serialize"),
             r#"{"json":{"points":[[0,0],[1.5,2]]}}"#
         );
         // Data TOML cannot hold stays JSON text.
@@ -256,11 +256,12 @@ mod tests {
             serde_json::json!([u64::MAX]),
         ] {
             let v = Value::Json(j);
-            assert!(serde_json::to_value(&v).unwrap()["json"].is_string());
+            assert!(serde_json::to_value(&v).expect("serialize")["json"].is_string());
             roundtrip(v);
         }
         // Files written before the native form still read.
-        let legacy: Value = serde_json::from_str(r#"{"json":"{\"k\":[1,2]}"}"#).unwrap();
+        let legacy: Value =
+            serde_json::from_str(r#"{"json":"{\"k\":[1,2]}"}"#).expect("legacy form");
         assert_eq!(legacy, Value::Json(serde_json::json!({"k": [1, 2]})));
     }
 

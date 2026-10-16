@@ -60,52 +60,43 @@ pub fn object_to_toml(o: &Object) -> String {
     }
     if !o.props.is_empty() {
         s.push_str("\n[props]\n");
-        // Long structured data gets its own table after the other properties, readable
-        // and diffable line by line.
-        let mut sections = Vec::new();
-        for (k, v) in &o.props {
-            let Some(text) = toml_emit::inline(&v.to_json()) else {
-                continue;
-            };
-            let line = format!("{} = {text}\n", toml_emit::key(k));
-            match v {
-                Value::Json(j) if line.len() > LONG_LINE && json_is_native(j) => {
-                    sections.push((k, j));
-                }
-                _ => s.push_str(&line),
-            }
-        }
-        for (k, j) in sections {
-            s.push_str(&json_section(k, j));
-        }
+        s.push_str(&props_to_toml(&o.props));
     }
     s
 }
 
-/// Above this length, native structured data is written as its own table.
-const LONG_LINE: usize = 100;
-
-/// `[props.<key>.json]` with one entry per line for an object, `[props.<key>]` +
-/// `json = …` otherwise.
-fn json_section(k: &str, j: &serde_json::Value) -> String {
-    let k = toml_emit::key(k);
-    match j {
-        serde_json::Value::Object(map) => {
-            let mut s = format!("\n[props.{k}.json]\n");
-            let mut entries: Vec<_> = map.iter().collect();
-            entries.sort_by_key(|(k, _)| k.as_str());
-            for (ek, ev) in entries {
-                if let Some(text) = toml_emit::multiline(ev) {
-                    s.push_str(&format!("{} = {text}\n", toml_emit::key(ek)));
+/// Properties in order, one per line, except long lists inside structured data, which are
+/// spread one element per line with dotted keys (`sketch.json.entities = [`…`]`): readable
+/// and diffable line by line, without moving the property.
+fn props_to_toml(props: &IndexMap<String, Value>) -> String {
+    let mut s = String::new();
+    for (k, v) in props {
+        let key = toml_emit::key(k);
+        match v {
+            Value::Json(j) if json_is_native(j) && toml_emit::spreads(j) => match j {
+                serde_json::Value::Object(map) => {
+                    let mut entries: Vec<_> = map.iter().collect();
+                    entries.sort_by_key(|(k, _)| k.as_str());
+                    for (ek, ev) in entries {
+                        if let Some(text) = toml_emit::multiline(ev) {
+                            s.push_str(&format!("{key}.json.{} = {text}\n", toml_emit::key(ek)));
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(text) = toml_emit::multiline(j) {
+                        s.push_str(&format!("{key}.json = {text}\n"));
+                    }
+                }
+            },
+            _ => {
+                if let Some(text) = toml_emit::inline(&v.to_json()) {
+                    s.push_str(&format!("{key} = {text}\n"));
                 }
             }
-            s
         }
-        _ => format!(
-            "\n[props.{k}]\njson = {}\n",
-            toml_emit::multiline(j).unwrap_or_default()
-        ),
     }
+    s
 }
 
 /// Parses one object from TOML.
@@ -169,24 +160,29 @@ pub fn object_from_toml(text: &str, file: &str) -> Result<Object, ProjectError> 
 
 /// Position of each `key =` line after `[props]`, to preserve property order.
 fn key_order<'a>(text: &str, keys: impl Iterator<Item = &'a String>) -> HashMap<String, usize> {
-    // Headers of structured-data tables (`[props.<key>.json]`, `[props.<key>]`).
-    let mut headers = HashMap::new();
-    for k in keys {
-        let q = toml_emit::key(k);
-        headers.insert(format!("[props.{q}.json]"), k.clone());
-        headers.insert(format!("[props.{q}]"), k.clone());
-    }
+    // Written key forms (`key = `, `key.json…`) of each property.
+    let written: Vec<(String, &String)> = keys.map(|k| (toml_emit::key(k), k)).collect();
     let mut in_props = false;
     let mut order = HashMap::new();
     for line in text.lines() {
+        // Continuation lines of multi-line arrays are indented or close the array.
+        if line.starts_with([' ', '\t', ']']) {
+            continue;
+        }
         let l = line.trim();
         if l.starts_with('[') {
             in_props = l == "[props]";
-            if let Some(k) = headers.get(l) {
-                let n = order.len();
-                order.entry(k.clone()).or_insert(n);
-            }
             continue;
+        }
+        if in_props {
+            if let Some((_, k)) = written.iter().find(|(w, _)| {
+                l.strip_prefix(w.as_str())
+                    .is_some_and(|r| r.trim_start().starts_with(['=', '.']))
+            }) {
+                let n = order.len();
+                order.entry((*k).clone()).or_insert(n);
+                continue;
+            }
         }
         if in_props {
             if let Some((k, _)) = l.split_once('=') {
@@ -381,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn long_structured_data_gets_its_own_table() {
+    fn long_lists_are_spread_one_element_per_line() {
         let doc = sample();
         let o = doc.objects().find(|o| o.name == "Box1").expect("box");
         let text = object_to_toml(o);
@@ -389,12 +385,32 @@ mod tests {
             text.contains("data = { json = { k = [1, 2, 3] } }\n"),
             "{text}"
         );
-        assert!(text.contains("\n[props.sketch.json]\nempty = []\nentities = [\n  { id = 1, kind = \"point\", x = 0.0, y = 0.0 },\n"), "{text}");
         assert!(
-            text.contains("\n[props.tags]\njson = [\n  [1, 2],\n"),
+            text.contains(
+                "sketch.json.empty = []\nsketch.json.entities = [\n  { id = 1, kind = \"point\", x = 0.0, y = 0.0 },\n"
+            ),
             "{text}"
         );
+        assert!(text.contains("tags.json = [\n  [1, 2],\n"), "{text}");
         assert!(!text.contains("\\\"entities"), "no JSON text left: {text}");
+        // Short lists stay on one line.
+        assert!(text.contains("list = [1, 0.5]\n"), "{text}");
+    }
+
+    #[test]
+    fn spread_data_keeps_property_order() {
+        let long = Value::Json(serde_json::json!({"points": vec![[0.5, 1.5]; 12], "n": 2}));
+        let o = Object::new("t", "a")
+            .with("n", Value::Int(1))
+            .with("big", long)
+            .with("dim", Value::Expr("80 mm".into()))
+            .with("after", Value::Int(3));
+        let text = object_to_toml(&o);
+        assert!(text.contains("big.json.points = [\n"), "{text}");
+        let back = object_from_toml(&text, "x.toml").expect("parse");
+        assert_eq!(back, o, "{text}");
+        let keys: Vec<_> = back.props.keys().collect();
+        assert_eq!(keys, o.props.keys().collect::<Vec<_>>(), "{text}");
     }
 
     #[test]
