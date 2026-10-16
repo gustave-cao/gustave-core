@@ -1,3 +1,5 @@
+use crate::batch::BATCH_OP;
+use crate::created::{Created, collect_created};
 use crate::session::{AuditEntry, Session};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -190,6 +192,9 @@ pub struct ExecResult {
     pub dry_run: bool,
     /// Recompute errors after the operation: `(object, message)`.
     pub errors: Vec<(String, String)>,
+    /// What the operation created: the `created` field of its result, completed with the
+    /// document objects that appeared (see [`Created`]).
+    pub created: Vec<Created>,
 }
 
 /// The registry of operations.
@@ -219,6 +224,77 @@ impl Registry {
         self.ops.get(id).map(|o| o.spec())
     }
 
+    fn op(&self, id: &str) -> Result<&Arc<dyn Operation>, OpError> {
+        self.ops
+            .get(id)
+            .ok_or_else(|| OpError::UnknownOperation(id.to_string()))
+    }
+
+    /// Risk levels a call needs: the operation's own risk, or for `core.batch` the risk of
+    /// every step. Fails on unknown operations and invalid batches.
+    pub fn required_risks(
+        &self,
+        id: &str,
+        params: &serde_json::Value,
+    ) -> Result<Vec<(String, Risk)>, OpError> {
+        let op = self.op(id)?;
+        if id != BATCH_OP {
+            return Ok(vec![(id.to_string(), op.spec().risk)]);
+        }
+        let batch = crate::batch::parse(params)?;
+        batch
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(i, step)| {
+                crate::batch::check_step(i, &step.op)?;
+                let risk = self.op(&step.op)?.spec().risk;
+                Ok((step.op.clone(), risk))
+            })
+            .collect()
+    }
+
+    /// Checks the policy; returns the highest risk of the call (recorded in the audit log).
+    fn authorize(
+        &self,
+        session: &Session,
+        id: &str,
+        params: &serde_json::Value,
+        confirmed: bool,
+    ) -> Result<Risk, OpError> {
+        let risks = self.required_risks(id, params)?;
+        let declared = self.op(id)?.spec().risk;
+        let mut max = declared;
+        for (step, risk) in risks {
+            max = max.max(risk);
+            if !confirmed && !session.policy.allows(risk) {
+                return Err(OpError::PermissionDenied {
+                    op: if step == id {
+                        step
+                    } else {
+                        format!("{id} → {step}")
+                    },
+                    risk,
+                });
+            }
+        }
+        Ok(max)
+    }
+
+    /// Runs an operation's handler (no recompute, no audit). `core.batch` is run by the
+    /// registry itself.
+    pub(crate) fn run_handler(
+        &self,
+        session: &mut Session,
+        id: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, OpError> {
+        if id == BATCH_OP {
+            return crate::batch::run(self, session, params);
+        }
+        self.op(id)?.run(session, params)
+    }
+
     /// Executes an operation with permission checks, optional dry run, recompute and audit.
     pub fn execute(
         &self,
@@ -227,80 +303,117 @@ impl Registry {
         params: serde_json::Value,
         opts: ExecOptions,
     ) -> Result<ExecResult, OpError> {
-        let op = self
-            .ops
-            .get(id)
-            .ok_or_else(|| OpError::UnknownOperation(id.to_string()))?;
-        let risk = op.spec().risk;
-        let outcome = if !opts.confirmed && !session.policy.allows(risk) {
-            Err(OpError::PermissionDenied {
-                op: id.to_string(),
-                risk,
-            })
-        } else {
-            self.run_inner(session, op.as_ref(), params.clone(), opts)
+        let declared = self.op(id)?.spec().risk;
+        let (risk, outcome) = match self.authorize(session, id, &params, opts.confirmed) {
+            Ok(risk) => (risk, self.run_inner(session, id, params.clone(), opts)),
+            Err(e) => (declared, Err(e)),
         };
-        session.audit.push(AuditEntry {
-            op: id.to_string(),
+        session.record_audit(audit_entry(
+            session,
+            id,
             risk,
-            origin: session.origin.clone(),
             params,
-            dry_run: opts.dry_run,
-            outcome: match &outcome {
-                Ok(_) => "ok".into(),
-                Err(e) => e.to_string(),
-            },
-        });
+            opts.dry_run,
+            &outcome,
+            false,
+        ));
         outcome
     }
 
+    /// Runs several operations as **one** undoable transaction (`core.batch`): all or
+    /// nothing, a single recompute and a single audit entry listing every step.
+    pub fn batch(
+        &self,
+        session: &mut Session,
+        label: Option<&str>,
+        steps: &[(&str, serde_json::Value)],
+        opts: ExecOptions,
+    ) -> Result<ExecResult, OpError> {
+        let steps: Vec<serde_json::Value> = steps
+            .iter()
+            .map(|(op, p)| serde_json::json!({"op": op, "params": p}))
+            .collect();
+        let mut params = serde_json::json!({ "steps": steps });
+        if let Some(l) = label {
+            params["label"] = serde_json::json!(l);
+        }
+        self.execute(session, BATCH_OP, params, opts)
+    }
+
     /// Dry run that also returns the resulting (recomputed) document, e.g. to draw a ghost
-    /// preview. Permission checks and audit apply as for [`Registry::execute`].
+    /// preview. Permission checks and audit apply as for [`Registry::execute`]: one audit
+    /// entry per call. Use it for previews requested by agents, scripts or an explicit
+    /// "Preview" button.
     pub fn preview(
         &self,
         session: &mut Session,
         id: &str,
         params: serde_json::Value,
     ) -> Result<(ExecResult, gustave_document::Document), OpError> {
-        let op = self
-            .ops
-            .get(id)
-            .ok_or_else(|| OpError::UnknownOperation(id.to_string()))?;
-        let risk = op.spec().risk;
-        if !session.policy.allows(risk) {
-            return Err(OpError::PermissionDenied {
-                op: id.to_string(),
-                risk,
-            });
-        }
-        let mut scratch = Session {
-            doc: session.doc.clone(),
-            features: session.features.clone(),
-            policy: session.policy,
-            origin: session.origin.clone(),
-            audit: Vec::new(),
-            dry_run: true,
+        self.preview_impl(session, id, params, false)
+    }
+
+    /// Preview for continuous interaction (ghost while the mouse moves, live drag): same as
+    /// [`Registry::preview`], but consecutive interactive previews of the same operation
+    /// from a human interface origin (`gui`) are coalesced into **one** audit entry
+    /// (`repeat` counts them, the last parameters are kept). Nothing is ever applied by a
+    /// preview, and the final commit goes through [`Registry::execute`] with its own entry.
+    /// Agents and scripts (any other origin) keep one entry per call.
+    pub fn preview_interactive(
+        &self,
+        session: &mut Session,
+        id: &str,
+        params: serde_json::Value,
+    ) -> Result<(ExecResult, gustave_document::Document), OpError> {
+        self.preview_impl(session, id, params, true)
+    }
+
+    fn preview_impl(
+        &self,
+        session: &mut Session,
+        id: &str,
+        params: serde_json::Value,
+        interactive: bool,
+    ) -> Result<(ExecResult, gustave_document::Document), OpError> {
+        let declared = self.op(id)?.spec().risk;
+        let outcome = match self.authorize(session, id, &params, false) {
+            Ok(risk) => self.dry_run(session, id, params.clone()).map(|r| (risk, r)),
+            Err(e) => Err(e),
         };
-        let before = session.doc.clone();
-        let outcome = op.run(&mut scratch, params.clone());
-        session.audit.push(AuditEntry {
-            op: id.to_string(),
+        let risk = outcome.as_ref().map_or(declared, |(r, _)| *r);
+        let audited = outcome.as_ref().map(|_| ()).map_err(Clone::clone);
+        session.record_audit(audit_entry(
+            session,
+            id,
             risk,
-            origin: session.origin.clone(),
             params,
-            dry_run: true,
-            outcome: match &outcome {
-                Ok(_) => "ok".into(),
-                Err(e) => e.to_string(),
-            },
-        });
-        let result = outcome?;
+            true,
+            &audited,
+            interactive,
+        ));
+        outcome.map(|(_, r)| r)
+    }
+
+    /// Runs the operation on a dry-run copy of the session and recomputes the copy.
+    fn dry_run(
+        &self,
+        session: &mut Session,
+        id: &str,
+        params: serde_json::Value,
+    ) -> Result<(ExecResult, gustave_document::Document), OpError> {
+        // Recalcul en place d'abord (ce ne sont que des caches) : la copie part d'un document
+        // à jour et seul ce que l'opération touche est recalculé — sinon chaque aperçu
+        // recalculerait à nouveau les objets sales du document d'origine.
+        session.doc.recompute(&session.features);
+        let mut scratch = session.dry_run_copy();
+        let result = self.run_handler(&mut scratch, id, params)?;
         let report = scratch.doc.recompute(&scratch.features);
         Ok((
             ExecResult {
                 op: id.to_string(),
+                created: collect_created(&result, &session.doc, &scratch.doc),
                 result,
-                changes: changes(&before, &scratch.doc),
+                changes: changes(&session.doc, &scratch.doc),
                 dry_run: true,
                 errors: report.errors,
             },
@@ -311,39 +424,48 @@ impl Registry {
     fn run_inner(
         &self,
         session: &mut Session,
-        op: &dyn Operation,
+        id: &str,
         params: serde_json::Value,
         opts: ExecOptions,
     ) -> Result<ExecResult, OpError> {
-        let before = session.doc.clone();
         if opts.dry_run {
-            let mut scratch = Session {
-                doc: session.doc.clone(),
-                features: session.features.clone(),
-                policy: session.policy,
-                origin: session.origin.clone(),
-                audit: Vec::new(),
-                dry_run: true,
-            };
-            let result = op.run(&mut scratch, params)?;
-            let report = scratch.doc.recompute(&scratch.features);
-            return Ok(ExecResult {
-                op: op.spec().id.clone(),
-                result,
-                changes: changes(&before, &scratch.doc),
-                dry_run: true,
-                errors: report.errors,
-            });
+            return self.dry_run(session, id, params).map(|(r, _)| r);
         }
-        let result = op.run(session, params)?;
+        let before = session.doc.clone();
+        let result = self.run_handler(session, id, params)?;
         let report = session.doc.recompute(&session.features);
         Ok(ExecResult {
-            op: op.spec().id.clone(),
+            op: id.to_string(),
+            created: collect_created(&result, &before, &session.doc),
             result,
             changes: changes(&before, &session.doc),
             dry_run: false,
             errors: report.errors,
         })
+    }
+}
+
+fn audit_entry<T>(
+    session: &Session,
+    id: &str,
+    risk: Risk,
+    params: serde_json::Value,
+    dry_run: bool,
+    outcome: &Result<T, OpError>,
+    interactive: bool,
+) -> AuditEntry {
+    AuditEntry {
+        op: id.to_string(),
+        risk,
+        origin: session.origin.clone(),
+        params,
+        dry_run,
+        outcome: match outcome {
+            Ok(_) => "ok".into(),
+            Err(e) => e.to_string(),
+        },
+        interactive,
+        repeat: 0,
     }
 }
 

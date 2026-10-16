@@ -4,8 +4,13 @@
 //! every built-in feature installed (used by the CLI, the MCP server and the apps).
 
 mod sketch;
+pub mod sketch_draw;
 
-pub use sketch::{SketchFeature, register_sketch_ops};
+pub use sketch::{SKETCH_KIND, SketchFeature, register_sketch_ops, sketch_created};
+pub use sketch_draw::{
+    CoincidentWith, DragParams, DragResult, DrawParams, DrawResult, Handle, Shape,
+    register_draw_ops, sketch_of,
+};
 
 use gustave_api::{Registry, Session};
 use gustave_document::{Document, FeatureRegistry};
@@ -21,6 +26,7 @@ pub fn full_features() -> FeatureRegistry {
 pub fn full_registry() -> Registry {
     let mut r = gustave_api::default_registry();
     register_sketch_ops(&mut r);
+    register_draw_ops(&mut r);
     r
 }
 

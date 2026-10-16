@@ -64,6 +64,27 @@ pub struct AuditEntry {
     pub dry_run: bool,
     /// Outcome (`ok` or the error message).
     pub outcome: String,
+    /// Interactive preview from a human-driven interface
+    /// ([`crate::Registry::preview_interactive`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interactive: bool,
+    /// Number of further identical-kind interactive previews coalesced into this entry
+    /// (same operation, same origin, consecutive); `params` and `outcome` are those of the
+    /// last one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repeat: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Origins whose interactive previews may be coalesced in the audit log: only a human
+/// driving the graphical interface (`gui`, `gui:<detail>`). Every other origin — language
+/// models and agents (`ai:<provider>`, `mcp`), scripts (`cli`, `python`) — is audited call
+/// by call, even for previews (liste blanche : une origine inconnue reste auditée).
+pub fn origin_allows_coalescing(origin: &str) -> bool {
+    origin == "gui" || origin.starts_with("gui:")
 }
 
 /// State an operation works on: a document, the feature registry, a policy and the audit log.
@@ -94,6 +115,45 @@ impl Session {
             audit: Vec::new(),
             dry_run: false,
         }
+    }
+
+    /// A copy of this session for a dry run: same document (history shared cheaply), features,
+    /// policy and origin, empty audit log, `dry_run` set.
+    pub fn dry_run_copy(&self) -> Session {
+        Session {
+            doc: self.doc.clone(),
+            features: self.features.clone(),
+            policy: self.policy,
+            origin: self.origin.clone(),
+            audit: Vec::new(),
+            dry_run: true,
+        }
+    }
+
+    /// Appends an audit entry. An interactive preview (`entry.interactive`) following an
+    /// interactive preview of the same operation from the same origin is coalesced into it
+    /// (`repeat` incremented, last parameters and outcome kept) when both succeeded or both
+    /// failed, only for human interface origins ([`origin_allows_coalescing`]).
+    pub fn record_audit(&mut self, entry: AuditEntry) {
+        if entry.interactive && entry.dry_run && origin_allows_coalescing(&entry.origin) {
+            if let Some(last) = self.audit.last_mut() {
+                // Succès et échecs ne sont pas mélangés : une série d'aperçus refusés reste
+                // distincte d'une série acceptée.
+                if last.interactive
+                    && last.dry_run
+                    && last.op == entry.op
+                    && last.origin == entry.origin
+                    && (last.outcome == "ok") == (entry.outcome == "ok")
+                {
+                    last.repeat = last.repeat.saturating_add(1);
+                    last.params = entry.params;
+                    last.outcome = entry.outcome;
+                    last.risk = last.risk.max(entry.risk);
+                    return;
+                }
+            }
+        }
+        self.audit.push(entry);
     }
 
     /// Sets the policy (builder).

@@ -5,17 +5,26 @@
 //! models, a [`Risk`] level and examples. The GUI, the CLI, Python, the MCP server and the
 //! AI assistant are all clients of the same [`Registry`], sharing one permission
 //! [`Policy`], dry-run support and an audit log.
+//!
+//! Several operations can run as one undoable, all-or-nothing transaction with
+//! `core.batch` ([`Registry::batch`]); interactive interfaces preview without flooding the
+//! audit log with [`Registry::preview_interactive`]; every result reports what it created
+//! in a uniform [`Created`] list ([`ExecResult::created`]).
 
+mod batch;
 mod core_ops;
+mod created;
 mod registry;
 mod session;
 mod summary;
 
+pub use batch::{BATCH_OP, BatchStep, MAX_BATCH_STEPS};
 pub use core_ops::register_core;
+pub use created::Created;
 pub use registry::{
     Example, ExecOptions, ExecResult, OpError, Operation, OperationSpec, Registry, Risk, TypedOp,
 };
-pub use session::{AuditEntry, Policy, Session};
+pub use session::{AuditEntry, Policy, Session, origin_allows_coalescing};
 pub use summary::{document_summary, summary_markdown};
 
 /// Registry with all core operations registered.

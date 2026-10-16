@@ -373,3 +373,116 @@ fn parametric_sketch_from_the_command_line() {
         .collect();
     assert_eq!(objects.len(), 2);
 }
+
+fn run_json(doc: &Path, op: &str, params: &str, extra: &[&str]) -> serde_json::Value {
+    let mut args = vec!["--json", "run", op, "-d", p(doc), "-p", params];
+    args.extend_from_slice(extra);
+    serde_json::from_str(&ok(&args)).expect("json result")
+}
+
+#[test]
+fn sketch_draw_and_drag_from_the_command_line() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let doc = dir.path().join("s.gustave");
+    ok(&["new", p(&doc)]);
+    assert!(ok(&["ops", "list"]).contains("sketch.draw"));
+    assert!(ok(&["ops", "describe", "sketch.drag_point"]).contains("example"));
+    run_json(&doc, "sketch.create", r#"{"name":"S"}"#, &[]);
+
+    // Dry run: nothing saved, but the created items are reported.
+    let line = r#"{"sketch":"S","shape":{"line":{"start":[0,0],"end":[20,1]}},"horizontal":true}"#;
+    let dry = run_json(&doc, "sketch.draw", line, &["--dry-run"]);
+    assert_eq!(dry["dry_run"], true);
+    assert!(
+        dry["created"].as_array().is_some_and(|c| c.len() == 4),
+        "{dry}"
+    );
+    let st = run_json(&doc, "sketch.status", r#"{"sketch":"S"}"#, &[]);
+    assert_eq!(st["result"]["entities"].as_array().map(Vec::len), Some(0));
+
+    let res = run_json(&doc, "sketch.draw", line, &[]);
+    let created = res["created"].as_array().expect("created");
+    let kinds: Vec<&str> = created.iter().filter_map(|c| c["kind"].as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "sketch.point",
+            "sketch.point",
+            "sketch.line",
+            "sketch.constraint"
+        ]
+    );
+    let end = res["result"]["handles"]["end"].as_u64().expect("end");
+    let drag = format!(r#"{{"sketch":"S","point":{end},"to":[30,7]}}"#);
+    let d = run_json(&doc, "sketch.drag_point", &drag, &[]);
+    assert!(d["result"]["at"][0].as_f64().expect("x") > 25.0, "{d}");
+    let st = run_json(&doc, "sketch.status", r#"{"sketch":"S"}"#, &[]);
+    let entities = st["result"]["entities"].as_array().expect("entities");
+    assert_eq!(entities.len(), 3);
+    let y = |id: u64| {
+        entities
+            .iter()
+            .find(|e| e["id"] == id)
+            .and_then(|e| e["entity"]["at"][1].as_f64())
+            .expect("point")
+    };
+    let start = res["result"]["handles"]["start"].as_u64().expect("start");
+    // Still horizontal after the drag: both ends at the same height.
+    assert!((y(start) - y(end)).abs() < 1e-6);
+}
+
+#[test]
+fn batch_from_the_command_line() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let doc = dir.path().join("b.gustaveproj");
+    ok(&["new", p(&doc)]);
+    let batch = r#"{"label":"Profile","steps":[
+        {"op":"core.parameter.set","params":{"name":"width","value":"40 mm"}},
+        {"op":"sketch.create","params":{"name":"P"}},
+        {"op":"sketch.add_line","params":{"sketch":"P","start":[0,0],"end":[10,0]}},
+        {"op":"sketch.add_constraint","params":{"sketch":"P",
+            "constraint":{"Distance":{"a":{"$from":"2/points/0"},"b":{"$from":"2/points/1"},"value":0}},
+            "value":"width"}}
+    ]}"#;
+    let dry = run_json(&doc, "core.batch", batch, &["--dry-run"]);
+    assert_eq!(dry["dry_run"], true);
+    assert!(gustave(&["eval", "width", "-d", p(&doc)]).status.code() != Some(0));
+    let res = run_json(&doc, "core.batch", batch, &[]);
+    assert_eq!(res["result"]["steps"].as_array().map(Vec::len), Some(4));
+    let kinds: Vec<&str> = res["created"]
+        .as_array()
+        .expect("created")
+        .iter()
+        .filter_map(|c| c["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"core.parameter") && kinds.contains(&"sketch.sketch"));
+    assert!(kinds.contains(&"sketch.line") && kinds.contains(&"sketch.constraint"));
+    let dim = res["result"]["steps"][3]["constraint"]
+        .as_u64()
+        .expect("dim");
+    assert_eq!(
+        ok(&["eval", &format!("P.dim_{dim}"), "-d", p(&doc)]).trim(),
+        "40 mm"
+    );
+
+    // All or nothing: a failing step leaves the document untouched.
+    let bad = r#"{"steps":[
+        {"op":"core.parameter.set","params":{"name":"height","value":"1 mm"}},
+        {"op":"sketch.add_line","params":{"sketch":"Nope","start":[0,0],"end":[1,0]}}
+    ]}"#;
+    let out = gustave(&["run", "core.batch", "-d", p(&doc), "-p", bad]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("step 1"));
+    assert!(gustave(&["eval", "height", "-d", p(&doc)]).status.code() != Some(0));
+
+    // A destructive step needs --yes, like the operation alone.
+    let del = r#"{"steps":[{"op":"core.object.delete","params":{"object":"P"}}]}"#;
+    let out = gustave(&["run", "core.batch", "-d", p(&doc), "-p", del]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+    let res = run_json(&doc, "core.batch", del, &["--yes"]);
+    assert_eq!(
+        res["result"]["steps"][0]["deleted"],
+        serde_json::json!(["P"])
+    );
+}

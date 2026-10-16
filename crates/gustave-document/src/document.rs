@@ -3,6 +3,7 @@ use crate::{Change, DocError, Object, ObjectId, ObjectState, TransactionRecord, 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Current document schema version (see `gustave-spec`).
@@ -35,14 +36,25 @@ impl Default for Metadata {
     }
 }
 
+/// Handle of an open grouped transaction ([`Document::begin_group`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a group must be committed or aborted"]
+pub struct GroupMark {
+    depth: usize,
+}
+
 /// A Gustave document: metadata + ordered object graph + history + evaluation results.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
     /// Metadata.
     pub meta: Metadata,
     pub(crate) objects: IndexMap<ObjectId, Object>,
-    pub(crate) undo: Vec<TransactionRecord>,
-    pub(crate) redo: Vec<TransactionRecord>,
+    // Les enregistrements sont partagés (`Arc`) : cloner un document pour un aperçu ne
+    // recopie pas tout l'historique.
+    pub(crate) undo: Vec<Arc<TransactionRecord>>,
+    pub(crate) redo: Vec<Arc<TransactionRecord>>,
+    /// Open grouped transactions: length of the undo stack when each group was opened.
+    pub(crate) groups: Vec<usize>,
     pub(crate) states: HashMap<ObjectId, ObjectState>,
     pub(crate) outputs: HashMap<ObjectId, crate::Outputs>,
 }
@@ -155,6 +167,9 @@ impl Document {
 
     /// Runs `f` inside a transaction. On success the changes are committed as one undo step;
     /// on error every change is rolled back and the error is returned.
+    ///
+    /// Inside a group ([`Document::begin_group`]), the committed transaction becomes part of
+    /// the group's single undo step.
     pub fn transact<R, E: From<DocError>>(
         &mut self,
         label: impl Into<String>,
@@ -169,12 +184,16 @@ impl Document {
             Ok(r) => {
                 let changes = std::mem::take(&mut tx.changes);
                 if !changes.is_empty() {
-                    self.redo.clear();
-                    self.undo.push(TransactionRecord {
+                    // Dans un groupe, la pile « refaire » n'est vidée qu'à la validation du
+                    // groupe : une annulation du groupe doit la laisser intacte.
+                    if self.groups.is_empty() {
+                        self.redo.clear();
+                    }
+                    self.undo.push(Arc::new(TransactionRecord {
                         label: label.into(),
                         origin: origin.into(),
                         changes,
-                    });
+                    }));
                 }
                 Ok(r)
             }
@@ -189,8 +208,100 @@ impl Document {
         }
     }
 
+    /// Opens a grouped transaction: every transaction committed until the matching
+    /// [`Document::commit_group`] is merged into **one** undo step, or rolled back together
+    /// by [`Document::abort_group`]. Groups nest; marks must be closed innermost first.
+    /// Undo and redo are refused while a group is open.
+    pub fn begin_group(&mut self) -> GroupMark {
+        self.groups.push(self.undo.len());
+        GroupMark {
+            depth: self.groups.len(),
+        }
+    }
+
+    /// `true` while a grouped transaction is open.
+    pub fn in_group(&self) -> bool {
+        !self.groups.is_empty()
+    }
+
+    fn close_group(&mut self, mark: GroupMark) -> Result<usize, DocError> {
+        if self.groups.len() != mark.depth {
+            return Err(DocError::Group(
+                "groups must be closed innermost first".into(),
+            ));
+        }
+        let start = self.groups.pop().unwrap_or(0).min(self.undo.len());
+        Ok(start)
+    }
+
+    /// Closes a group, merging its transactions into one undo step labelled `label`
+    /// (nothing is recorded if the group made no change). Returns the number of changes.
+    pub fn commit_group(
+        &mut self,
+        mark: GroupMark,
+        label: impl Into<String>,
+        origin: impl Into<String>,
+    ) -> Result<usize, DocError> {
+        let start = self.close_group(mark)?;
+        let records: Vec<Arc<TransactionRecord>> = self.undo.drain(start..).collect();
+        let changes: Vec<Change> = records
+            .iter()
+            .flat_map(|r| r.changes.iter().cloned())
+            .collect();
+        let n = changes.len();
+        if n > 0 {
+            if self.groups.is_empty() {
+                self.redo.clear();
+            }
+            self.undo.push(Arc::new(TransactionRecord {
+                label: label.into(),
+                origin: origin.into(),
+                changes,
+            }));
+        }
+        Ok(n)
+    }
+
+    /// Closes a group and rolls back every change made since [`Document::begin_group`].
+    pub fn abort_group(&mut self, mark: GroupMark) -> Result<(), DocError> {
+        let start = self.close_group(mark)?;
+        let records: Vec<Arc<TransactionRecord>> = self.undo.drain(start..).collect();
+        for r in records.iter().rev() {
+            for c in r.changes.iter().rev() {
+                self.apply(&c.inverse())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `f` as one grouped transaction ([`Document::begin_group`]): committed as a
+    /// single undo step on success, entirely rolled back on error.
+    pub fn group<R, E: From<DocError>>(
+        &mut self,
+        label: impl Into<String>,
+        origin: impl Into<String>,
+        f: impl FnOnce(&mut Document) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let mark = self.begin_group();
+        match f(self) {
+            Ok(r) => {
+                self.commit_group(mark, label, origin)?;
+                Ok(r)
+            }
+            Err(e) => {
+                self.abort_group(mark)?;
+                Err(e)
+            }
+        }
+    }
+
     /// Undoes the last transaction; returns its label.
     pub fn undo(&mut self) -> Result<String, DocError> {
+        if self.in_group() {
+            return Err(DocError::Group(
+                "cannot undo inside a grouped transaction".into(),
+            ));
+        }
         let rec = self.undo.pop().ok_or(DocError::EmptyHistory("undo"))?;
         for c in rec.changes.iter().rev() {
             self.apply(&c.inverse())?;
@@ -202,6 +313,11 @@ impl Document {
 
     /// Redoes the last undone transaction; returns its label.
     pub fn redo(&mut self) -> Result<String, DocError> {
+        if self.in_group() {
+            return Err(DocError::Group(
+                "cannot redo inside a grouped transaction".into(),
+            ));
+        }
         let rec = self.redo.pop().ok_or(DocError::EmptyHistory("redo"))?;
         for c in &rec.changes {
             self.apply(c)?;

@@ -85,6 +85,13 @@ pub trait Feature: Send + Sync {
 
     /// Evaluates the object. Errors must be human-readable: they are shown to the user.
     fn evaluate(&self, ctx: &EvalContext<'_>, object: &Object) -> Result<Outputs, String>;
+
+    /// Called before an object of this kind is deleted through a deletion plan
+    /// ([`FeatureRegistry::plan_delete`], used by `core.object.delete`): the feature may
+    /// veto the deletion or extend it. Default: nothing.
+    fn before_delete(&self, doc: &Document, object: &Object, plan: &mut crate::DeletePlan) {
+        let _ = (doc, object, plan);
+    }
 }
 
 /// Default evaluation for kinds without a dedicated feature: every property is evaluated
@@ -138,6 +145,7 @@ impl Feature for ParameterFeature {
 #[derive(Clone)]
 pub struct FeatureRegistry {
     features: HashMap<&'static str, Arc<dyn Feature>>,
+    pub(crate) delete_hooks: Vec<(&'static str, Arc<crate::DeleteHook>)>,
 }
 
 impl Default for FeatureRegistry {
@@ -145,6 +153,7 @@ impl Default for FeatureRegistry {
     fn default() -> Self {
         let mut r = Self {
             features: HashMap::new(),
+            delete_hooks: Vec::new(),
         };
         r.register(ParameterFeature);
         r

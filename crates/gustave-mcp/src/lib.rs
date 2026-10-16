@@ -460,6 +460,52 @@ mod tests {
     }
 
     #[test]
+    fn batch_tool_is_one_audited_transaction() {
+        let (mut s, saves) = server(Policy::WRITE);
+        let tools = call(&mut s, 1, "tools/list", json!({}));
+        assert!(
+            tools["result"]["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .any(|t| t["name"] == "core_batch")
+        );
+        let r = call(
+            &mut s,
+            2,
+            "tools/call",
+            json!({"name": "core_batch", "arguments": {"steps": [
+                {"op": "core.parameter.set", "params": {"name": "a", "value": "1 mm"}},
+                {"op": "core.parameter.set", "params": {"name": "b", "value": "a * 2"}}
+            ]}}),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let created = &r["result"]["structuredContent"]["created"];
+        assert_eq!(created.as_array().map(Vec::len), Some(2), "{created}");
+        assert_eq!(*saves.borrow(), 1, "saved once");
+        assert_eq!(s.session().doc.undo_labels().len(), 1);
+        // A destructive step is refused under the write policy: nothing applied.
+        let r = call(
+            &mut s,
+            3,
+            "tools/call",
+            json!({"name": "core_batch", "arguments": {"steps": [
+                {"op": "core.parameter.set", "params": {"name": "c", "value": "1 mm"}},
+                {"op": "core.object.delete", "params": {"object": "b"}}
+            ]}}),
+        );
+        assert_eq!(r["result"]["isError"], true);
+        assert!(s.session().doc.by_name("c").is_none());
+        let audit = &s.session().audit;
+        assert_eq!(audit.len(), 2);
+        assert!(
+            audit
+                .iter()
+                .all(|a| a.op == "core.batch" && a.origin == "mcp")
+        );
+    }
+
+    #[test]
     fn http_transport_requires_token_and_loopback() {
         use std::io::{Read, Write};
         let (mut s, _) = server(Policy::WRITE);

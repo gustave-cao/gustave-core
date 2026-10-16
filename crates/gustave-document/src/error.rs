@@ -30,6 +30,17 @@ pub enum DocError {
     /// Nothing to undo / redo.
     #[error("nothing to {0}")]
     EmptyHistory(&'static str),
+    /// Misuse of grouped transactions (undo inside a group, groups closed out of order).
+    #[error("grouped transaction: {0}")]
+    Group(String),
+    /// A deletion was vetoed by a feature or an application hook.
+    #[error("cannot delete `{name}`: {}", reasons.join("; "))]
+    DeletionRefused {
+        /// Name of the object.
+        name: String,
+        /// Why (one entry per veto).
+        reasons: Vec<String>,
+    },
     /// Unsupported schema version.
     #[error("unsupported document schema version {found} (this build supports up to {supported})")]
     SchemaVersion {

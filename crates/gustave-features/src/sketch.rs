@@ -9,7 +9,7 @@
 //! Outputs: `status`, `dof`, `converged`, `max_residual`, `solved` (json) and the evaluated
 //! value of every `dim_<n>`.
 
-use gustave_api::{OpError, Registry, Risk, Session, TypedOp};
+use gustave_api::{Created, OpError, Registry, Risk, Session, TypedOp};
 use gustave_document::{
     DocError, EvalContext, Feature, Object, ObjectId, Outputs, Transaction, Value,
 };
@@ -20,7 +20,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-const KIND: &str = "sketch.sketch";
+/// Kind of the `sketch.sketch` objects.
+pub const SKETCH_KIND: &str = "sketch.sketch";
+const KIND: &str = SKETCH_KIND;
 
 /// Dimension (length or angle) expected by a dimensional constraint.
 fn constraint_dimension(c: &Constraint) -> Option<Dimension> {
@@ -34,7 +36,7 @@ fn constraint_dimension(c: &Constraint) -> Option<Dimension> {
     })
 }
 
-fn load_sketch(o: &Object) -> Result<Sketch, String> {
+pub(crate) fn load_sketch(o: &Object) -> Result<Sketch, String> {
     match o.props.get("sketch") {
         Some(Value::Json(j)) => serde_json::from_value(j.clone()).map_err(|e| e.to_string()),
         None => Ok(Sketch::new()),
@@ -54,7 +56,7 @@ fn status_text(r: &SolveReport) -> String {
 }
 
 /// Applies the `dim_<n>` properties (evaluated through `eval`) to the sketch.
-fn apply_dimensions(
+pub(crate) fn apply_dimensions(
     sketch: &mut Sketch,
     o: &Object,
     mut eval: impl FnMut(&Value) -> Result<Value, String>,
@@ -101,22 +103,7 @@ impl Feature for SketchFeature {
 
     fn evaluate(&self, ctx: &EvalContext<'_>, object: &Object) -> Result<Outputs, String> {
         let mut sketch = load_sketch(object)?;
-        let dims = apply_dimensions(&mut sketch, object, |v| ctx.eval_value(v))?;
-        let report = sketch.solve();
-        if let SketchStatus::OverConstrained { conflicting, .. } = &report.status {
-            if !conflicting.is_empty() {
-                return Err(format!(
-                    "conflicting constraints {conflicting:?}: {}",
-                    status_text(&report)
-                ));
-            }
-        }
-        if !report.converged {
-            return Err(format!(
-                "sketch did not converge (max residual {:.3e})",
-                report.max_residual
-            ));
-        }
+        let (report, dims) = solve_checked(&mut sketch, object, |v| ctx.eval_value(v))?;
         let mut out = Outputs::new();
         out.insert("status".into(), Value::Text(status_text(&report)));
         out.insert("dof".into(), Value::Int(report.dof as i64));
@@ -135,11 +122,63 @@ impl Feature for SketchFeature {
     }
 }
 
+/// Applies the driving dimensions of `object` and solves `sketch`; fails as the evaluation
+/// of the sketch object would (bad dimension, conflicting constraints, no convergence).
+pub(crate) fn solve_checked(
+    sketch: &mut Sketch,
+    object: &Object,
+    eval: impl FnMut(&Value) -> Result<Value, String>,
+) -> Result<(SolveReport, Vec<(String, Value)>), String> {
+    let dims = apply_dimensions(sketch, object, eval)?;
+    let report = sketch.solve();
+    if let SketchStatus::OverConstrained { conflicting, .. } = &report.status {
+        if !conflicting.is_empty() {
+            return Err(format!(
+                "conflicting constraints {conflicting:?}: {}",
+                status_text(&report)
+            ));
+        }
+    }
+    if !report.converged {
+        return Err(format!(
+            "sketch did not converge (max residual {:.3e})",
+            report.max_residual
+        ));
+    }
+    Ok((report, dims))
+}
+
+/// Evaluates a property outside of a recompute pass (expressions against the last
+/// recompute of `doc`).
+pub(crate) fn eval_in(doc: &gustave_document::Document, v: &Value) -> Result<Value, String> {
+    match v {
+        Value::Expr(src) => EvalContext::evaluate_in(doc, src).map(Value::Quantity),
+        other => Ok(other.clone()),
+    }
+}
+
+/// Entities and constraints present in `after` but not in `before`, in the uniform form
+/// (`sketch.point`, `sketch.line`, `sketch.circle`, `sketch.arc`, `sketch.constraint`).
+pub fn sketch_created(before: &Sketch, after: &Sketch, sketch_name: &str) -> Vec<Created> {
+    let mut out: Vec<Created> = after
+        .entities()
+        .filter(|(id, _)| before.entity(*id).is_none())
+        .map(|(id, e)| Created::item(&format!("sketch.{}", e.kind_name()), id.0, sketch_name))
+        .collect();
+    out.extend(
+        after
+            .constraints()
+            .filter(|(id, _)| before.constraint(*id).is_none())
+            .map(|(id, _)| Created::item("sketch.constraint", id.0, sketch_name)),
+    );
+    out
+}
+
 // ---------------------------------------------------------------------------------------
 // Operations
 // ---------------------------------------------------------------------------------------
 
-fn length(v: &serde_json::Value) -> Result<f64, OpError> {
+pub(crate) fn length(v: &serde_json::Value) -> Result<f64, OpError> {
     match v {
         serde_json::Value::Number(n) => n
             .as_f64()
@@ -159,7 +198,7 @@ fn length(v: &serde_json::Value) -> Result<f64, OpError> {
     }
 }
 
-fn sketch_obj(s: &Session, name: &str) -> Result<(ObjectId, Sketch), OpError> {
+pub(crate) fn sketch_obj(s: &Session, name: &str) -> Result<(ObjectId, Sketch), OpError> {
     let o = s.doc.resolve(name)?;
     if o.kind != KIND {
         return Err(OpError::Failed(format!(
@@ -172,30 +211,34 @@ fn sketch_obj(s: &Session, name: &str) -> Result<(ObjectId, Sketch), OpError> {
 
 /// Re-solves with current dimension values (to keep stored geometry near the solution)
 /// and stores the sketch.
-fn store(t: &mut Transaction<'_>, id: ObjectId, mut sketch: Sketch) -> Result<(), DocError> {
+pub(crate) fn store(
+    t: &mut Transaction<'_>,
+    id: ObjectId,
+    mut sketch: Sketch,
+) -> Result<(), DocError> {
     if let Some(o) = t.doc().get(id) {
         let snapshot = o.clone();
         let doc = t.doc();
-        let _ = apply_dimensions(&mut sketch, &snapshot, |v| match v {
-            Value::Expr(src) => EvalContext::evaluate_in(doc, src).map(Value::Quantity),
-            other => Ok(other.clone()),
-        });
+        let _ = apply_dimensions(&mut sketch, &snapshot, |v| eval_in(doc, v));
     }
     let _ = sketch.solve();
     let json = serde_json::to_value(&sketch).unwrap_or(serde_json::Value::Null);
     t.set(id, "sketch", Some(Value::Json(json)))
 }
 
+/// Edits a sketch in one transaction; returns the closure result and what was created.
 fn edit<R>(
     s: &mut Session,
     sketch_name: &str,
     label: &str,
     f: impl FnOnce(&mut Sketch, &mut Vec<(String, Value)>) -> Result<R, OpError>,
-) -> Result<R, OpError> {
+) -> Result<(R, Vec<Created>), OpError> {
     s.doc.recompute(&s.features);
     let (id, mut sketch) = sketch_obj(s, sketch_name)?;
+    let before = sketch.clone();
     let mut props = Vec::new();
     let r = f(&mut sketch, &mut props)?;
+    let created = sketch_created(&before, &sketch, sketch_name);
     let origin = s.origin.clone();
     s.doc
         .transact(format!("{label} ({sketch_name})"), origin, |t| {
@@ -204,7 +247,7 @@ fn edit<R>(
             }
             store(t, id, sketch)
         })?;
-    Ok(r)
+    Ok((r, created))
 }
 
 fn dim_value(v: &str) -> Value {
@@ -214,7 +257,7 @@ fn dim_value(v: &str) -> Value {
     }
 }
 
-fn sk(e: gustave_sketch::SketchError) -> OpError {
+pub(crate) fn sk(e: gustave_sketch::SketchError) -> OpError {
     OpError::Failed(e.to_string())
 }
 
@@ -226,8 +269,11 @@ struct CreateParams {
 }
 
 #[derive(Serialize, JsonSchema)]
-struct Created {
+struct SketchCreated {
+    /// Sketch name.
     name: String,
+    /// The new sketch object (uniform form).
+    created: Vec<Created>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -275,6 +321,8 @@ struct EntityIds {
     entity: u32,
     /// Ids of the defining points.
     points: Vec<u32>,
+    /// Everything created (uniform form: `sketch.line`, `sketch.point`…).
+    created: Vec<Created>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -294,6 +342,8 @@ struct ConstraintParams {
 struct ConstraintAdded {
     /// Constraint id.
     constraint: u32,
+    /// The constraint (uniform form).
+    created: Vec<Created>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -362,6 +412,8 @@ struct RectIds {
     corners: Vec<u32>,
     /// Width and height constraint ids.
     dimensions: Vec<u32>,
+    /// Everything created: lines, points and constraints (uniform form).
+    created: Vec<Created>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -377,6 +429,14 @@ struct Status {
     converged: bool,
     entities: Vec<serde_json::Value>,
     constraints: Vec<serde_json::Value>,
+}
+
+fn entity_ids(((entity, points), created): ((u32, Vec<u32>), Vec<Created>)) -> EntityIds {
+    EntityIds {
+        entity,
+        points,
+        created,
+    }
 }
 
 /// Registers `sketch.*` operations.
@@ -397,10 +457,11 @@ pub fn register_sketch_ops(r: &mut Registry) {
                         .map_err(|e| OpError::Failed(e.to_string()))?,
                 ),
             );
+            let created = vec![Created::object(&o)];
             let origin = s.origin.clone();
             s.doc
                 .transact(format!("Create {name}"), origin, |t| t.add(o))?;
-            Ok(Created { name })
+            Ok(SketchCreated { name, created })
         },
     ));
 
@@ -421,11 +482,9 @@ pub fn register_sketch_ops(r: &mut Registry) {
                 } else {
                     sk_.add_point(at)
                 };
-                Ok(EntityIds {
-                    entity: id.0.0,
-                    points: vec![id.0.0],
-                })
+                Ok((id.0.0, vec![id.0.0]))
             })
+            .map(entity_ids)
         },
     ));
 
@@ -445,11 +504,9 @@ pub fn register_sketch_ops(r: &mut Registry) {
                 let l = sk_.add_line_xy(a, b);
                 sk_.set_construction(l.0, p.construction).map_err(sk)?;
                 let (pa, pb) = sk_.line_points(l).map_err(sk)?;
-                Ok(EntityIds {
-                    entity: l.0.0,
-                    points: vec![pa.0.0, pb.0.0],
-                })
+                Ok((l.0.0, vec![pa.0.0, pb.0.0]))
             })
+            .map(entity_ids)
         },
     ));
 
@@ -469,11 +526,9 @@ pub fn register_sketch_ops(r: &mut Registry) {
                 let center = sk_.add_point(c);
                 let circle = sk_.add_circle(center, r).map_err(sk)?;
                 sk_.set_construction(circle.0, p.construction).map_err(sk)?;
-                Ok(EntityIds {
-                    entity: circle.0.0,
-                    points: vec![center.0.0],
-                })
+                Ok((circle.0.0, vec![center.0.0]))
             })
+            .map(entity_ids)
         },
     ));
 
@@ -506,7 +561,11 @@ pub fn register_sketch_ops(r: &mut Registry) {
                     }
                     props.push((format!("dim_{}", id.0), dim_value(v)));
                 }
-                Ok(ConstraintAdded { constraint: id.0 })
+                Ok(id.0)
+            })
+            .map(|(constraint, created)| ConstraintAdded {
+                constraint,
+                created,
             })
         },
     ));
@@ -531,11 +590,9 @@ pub fn register_sketch_ops(r: &mut Registry) {
                 let (pc, pa, pb) = (sk_.add_point(c), sk_.add_point(a), sk_.add_point(b));
                 let arc = sk_.add_arc(pc, pa, pb).map_err(sk)?;
                 sk_.set_construction(arc.0, p.construction).map_err(sk)?;
-                Ok(EntityIds {
-                    entity: arc.0.0,
-                    points: vec![pc.0.0, pa.0.0, pb.0.0],
-                })
+                Ok((arc.0.0, vec![pc.0.0, pa.0.0, pb.0.0]))
             })
+            .map(entity_ids)
         },
     ));
 
@@ -553,6 +610,7 @@ pub fn register_sketch_ops(r: &mut Registry) {
                 sk_.set_construction(gustave_sketch::EntityId(p.entity), p.construction)
                     .map_err(sk)
             })
+            .map(|_| ())
         },
     ));
 
@@ -576,6 +634,7 @@ pub fn register_sketch_ops(r: &mut Registry) {
                 props.push((format!("dim_{}", p.constraint), dim_value(&p.value)));
                 Ok(())
             })
+            .map(|_| ())
         },
     ));
 
@@ -649,8 +708,10 @@ pub fn register_sketch_ops(r: &mut Registry) {
                     lines: lines.iter().map(|l| l.0.0).collect(),
                     corners: ends.iter().map(|e| e.0.0.0).collect(),
                     dimensions: vec![wd.0, hd.0],
+                    created: Vec::new(),
                 })
             })
+            .map(|(r, created)| RectIds { created, ..r })
         },
     ));
 

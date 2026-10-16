@@ -1,7 +1,8 @@
 //! Core operations (`core.*`), available in every application.
 
+use crate::batch::{BATCH_OP, BatchParams, BatchResult};
 use crate::summary::{DocumentSummary, document_summary, summary_markdown};
-use crate::{OpError, Registry, Risk, Session, TypedOp};
+use crate::{Created, OpError, Registry, Risk, Session, TypedOp};
 use gustave_document::{DocError, Object, ObjectId, ObjectState, Value};
 use gustave_units::Quantity;
 use schemars::JsonSchema;
@@ -70,6 +71,21 @@ struct CreatedResult {
     id: String,
     /// Name of the new object.
     name: String,
+    /// The new object (uniform form shared by every operation).
+    created: Vec<Created>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct DeleteResult {
+    /// Names of the deleted objects: the requested one first, then those deleted with it
+    /// by a deletion hook.
+    deleted: Vec<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ParamSetResult {
+    /// The parameter, when it was created by this call.
+    created: Vec<Created>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -266,21 +282,33 @@ pub fn register_core(r: &mut Registry) {
                 obj.props.insert(k, v);
             }
             let name = obj.name.clone();
+            let created = vec![Created::object(&obj)];
             let id = tx(s, format!("Create {name}"), |t| t.add(obj))?;
-            Ok(CreatedResult { id: id.to_string(), name })
+            Ok(CreatedResult {
+                id: id.to_string(),
+                name,
+                created,
+            })
         },
     ));
 
     r.register(TypedOp::new(
         "core.object.delete",
         "Delete an object",
-        "Deletes an object. Fails if other objects depend on it (the error lists them).",
+        "Deletes an object. Fails if other objects depend on it (the error lists them), or if \
+         the application refuses it (e.g. an electrical device still placed on a folio): the \
+         error lists every reason. Applications may also delete related objects with it; the \
+         result lists everything deleted (use a dry run to see it first).",
         Risk::Destructive,
         vec![("Delete Box1", json!({"object": "Box1"}))],
         |s, p: ObjectParam| {
             let id = find(s, &p.object)?;
-            tx(s, format!("Delete {}", p.object), |t| {
-                t.remove(id).map(|_| ())
+            let plan = s.features.plan_delete(&s.doc, id)?;
+            let removed = tx(s, format!("Delete {}", p.object), |t| {
+                t.remove_planned(&plan)
+            })?;
+            Ok(DeleteResult {
+                deleted: removed.into_iter().map(|o| o.name).collect(),
             })
         },
     ));
@@ -430,14 +458,20 @@ pub fn register_core(r: &mut Registry) {
         |s, p: ParamSetParams| {
             let existing = s.doc.by_name(&p.name).map(|o| o.id);
             let label = format!("Set parameter {}", p.name);
+            let mut created = Vec::new();
             tx(s, label, |t| {
                 let id = match existing {
                     Some(id) => id,
-                    None => t.add(Object::new("core.parameter", p.name.clone()))?,
+                    None => {
+                        let o = Object::new("core.parameter", p.name.clone());
+                        created.push(Created::object(&o));
+                        t.add(o)?
+                    }
                 };
                 t.set(id, "value", Some(Value::Expr(p.value.clone())))?;
                 t.set(id, "unit", p.unit.clone().map(Value::Text))
-            })
+            })?;
+            Ok(ParamSetResult { created })
         },
     ));
 
@@ -508,6 +542,42 @@ pub fn register_core(r: &mut Registry) {
                 value: v,
                 text: format!("{v} {}", p.to),
             })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        BATCH_OP,
+        "Run several operations as one transaction",
+        "Runs `steps` (a list of `{op, params}`) in order as ONE undoable transaction: if a \
+         step fails, nothing is applied. The document is recomputed once at the end. Every \
+         step is checked against the permission policy (the batch needs the highest risk of \
+         its steps). A step can reuse a value from an earlier step's result with \
+         `{\"$from\": \"<step>/<json pointer>\"}`, e.g. `{\"$from\": \"1/points/0\"}`. \
+         `core.batch` and `core.history.*` cannot be steps. Use a dry run to preview the \
+         whole batch. Returns every step result and everything created.",
+        Risk::Write,
+        vec![
+            (
+                "Two parameters in one undo step",
+                json!({"label": "Plate size", "steps": [
+                    {"op": "core.parameter.set", "params": {"name": "width", "value": "80 mm"}},
+                    {"op": "core.parameter.set", "params": {"name": "height", "value": "width / 2"}}
+                ]}),
+            ),
+            (
+                "Line, then a constraint on the line just created",
+                json!({"steps": [
+                    {"op": "sketch.add_line", "params": {"sketch": "Profile", "start": [0, 0], "end": [40, 0]}},
+                    {"op": "sketch.add_constraint", "params": {"sketch": "Profile",
+                        "constraint": {"Horizontal": {"line": {"$from": "0/entity"}}}}}
+                ]}),
+            ),
+        ],
+        // Exécuté par le registre lui-même (il a besoin du registre pour lancer les étapes).
+        |_, _: BatchParams| -> Result<BatchResult, OpError> {
+            Err(OpError::Failed(
+                "core.batch must be run through Registry::execute".into(),
+            ))
         },
     ));
 

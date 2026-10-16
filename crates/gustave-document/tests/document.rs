@@ -233,3 +233,131 @@ fn large_documents_recompute_correctly_in_parallel() {
         Some(Value::Quantity(Quantity::mm(2029.0)))
     );
 }
+
+#[test]
+fn grouped_transactions_are_one_undo_step() {
+    let mut doc = Document::new("t");
+    doc.transact("first", "test", |t| t.add(param("a", "1 mm")).map(|_| ()))
+        .expect("first");
+    doc.undo().expect("undo");
+    assert_eq!(doc.redo_labels(), ["first"]);
+    let mark = doc.begin_group();
+    doc.transact("x", "test", |t| t.add(param("x", "1 mm")).map(|_| ()))
+        .expect("x");
+    // Nested group, merged into the outer one.
+    let inner = doc.begin_group();
+    doc.transact("y", "test", |t| t.add(param("y", "x * 2")).map(|_| ()))
+        .expect("y");
+    assert!(matches!(doc.undo(), Err(DocError::Group(_))));
+    assert_eq!(doc.commit_group(inner, "inner", "test").expect("inner"), 1);
+    assert_eq!(
+        doc.redo_labels(),
+        ["first"],
+        "redo kept while the group is open"
+    );
+    assert_eq!(doc.commit_group(mark, "both", "test").expect("commit"), 2);
+    assert_eq!(doc.undo_labels(), ["both"]);
+    assert!(doc.redo_labels().is_empty());
+    assert_eq!(doc.undo().expect("undo"), "both");
+    assert!(doc.is_empty());
+    doc.redo().expect("redo");
+    assert_eq!(doc.len(), 2);
+}
+
+#[test]
+fn aborted_group_rolls_everything_back() {
+    let mut doc = Document::new("t");
+    doc.transact("a", "test", |t| t.add(param("a", "1 mm")).map(|_| ()))
+        .expect("a");
+    let before = doc.clone();
+    let r: Result<(), DocError> = doc.group("g", "test", |d| {
+        d.transact("b", "test", |t| t.add(param("b", "2 mm")).map(|_| ()))?;
+        let a = d.by_name("a").expect("a").id;
+        d.transact("rename", "test", |t| t.rename(a, "c"))?;
+        Err(DocError::NameNotFound("boom".into()))
+    });
+    assert!(r.is_err());
+    assert_eq!(doc, before);
+    assert_eq!(doc.undo_labels(), ["a"]);
+    // Out-of-order close is refused.
+    let outer = doc.begin_group();
+    let inner = doc.begin_group();
+    assert!(matches!(doc.abort_group(outer), Err(DocError::Group(_))));
+    doc.abort_group(inner).expect("inner");
+    doc.abort_group(outer).expect("outer");
+    assert!(!doc.in_group());
+}
+
+struct Guarded;
+
+impl Feature for Guarded {
+    fn kind(&self) -> &'static str {
+        "test.guarded"
+    }
+    fn evaluate(&self, _: &EvalContext<'_>, _: &Object) -> Result<Outputs, String> {
+        Ok(Outputs::new())
+    }
+    fn before_delete(&self, _: &Document, o: &Object, plan: &mut DeletePlan) {
+        if o.props.contains_key("locked") {
+            plan.veto(format!("{} is locked", o.name));
+        }
+    }
+}
+
+#[test]
+fn deletion_hooks_veto_and_cascade() {
+    let mut doc = Document::new("t");
+    let (locked, free, note, other) = (
+        Object::new("test.guarded", "L").with("locked", Value::Bool(true)),
+        Object::new("test.guarded", "F"),
+        Object::new("test.note", "N").with("about", Value::Text("F".into())),
+        Object::new("test.other", "O").with("tag", Value::Text("F".into())),
+    );
+    let (lid, fid, nid, oid) = (locked.id, free.id, note.id, other.id);
+    doc.transact("add", "test", |t| {
+        for o in [locked, free, note, other] {
+            t.add(o)?;
+        }
+        Ok::<_, DocError>(())
+    })
+    .expect("add");
+    let mut f = FeatureRegistry::default();
+    f.register(Guarded);
+    // Notes follow the object they are about; tags are cleared.
+    f.add_delete_hook("notes", |d, o, plan| {
+        for n in d.objects() {
+            if n.props.get("about") == Some(&Value::Text(o.name.clone())) {
+                plan.also_remove(n.id);
+            }
+            if n.props.get("tag") == Some(&Value::Text(o.name.clone())) {
+                plan.also_set(n.id, "tag", None);
+            }
+        }
+    });
+    f.add_delete_hook("never", |_, o, plan| {
+        if o.name == "L" {
+            plan.veto("L is referenced by a drawing");
+        }
+    });
+    assert_eq!(f.delete_hooks(), ["notes", "never"]);
+
+    let plan = f.plan_delete(&doc, lid).expect("plan");
+    let err = doc
+        .transact("del", "test", |t| t.remove_planned(&plan))
+        .expect_err("vetoed");
+    assert_eq!(
+        err.to_string(),
+        "cannot delete `L`: L is locked; L is referenced by a drawing"
+    );
+
+    let plan = f.plan_delete(&doc, fid).expect("plan");
+    assert_eq!(plan.removed(), [fid, nid]);
+    let removed = doc
+        .transact("del", "test", |t| t.remove_planned(&plan))
+        .expect("deleted");
+    assert_eq!(removed.len(), 2);
+    assert!(doc.get(fid).is_none() && doc.get(nid).is_none());
+    assert!(!doc.get(oid).expect("O").props.contains_key("tag"));
+    doc.undo().expect("one undo step");
+    assert!(doc.get(nid).is_some());
+}
