@@ -114,9 +114,14 @@ impl Value {
                             })
                             .collect::<Result<_, _>>()?,
                     ),
-                    "json" => {
-                        Value::Json(serde_json::from_str(text()?).map_err(|e| e.to_string())?)
-                    }
+                    // Native form (`{ json = { … } }`), or JSON text: the legacy form, still
+                    // written for data TOML cannot hold (see `json_is_native`).
+                    "json" => match v {
+                        J::String(t) => {
+                            Value::Json(serde_json::from_str(t).map_err(|e| e.to_string())?)
+                        }
+                        other => Value::Json(other.clone()),
+                    },
                     other => return Err(format!("unknown value tag `{other}`")),
                 }
             }
@@ -140,6 +145,22 @@ pub(crate) fn quantity_to_text(q: &Quantity) -> String {
     }
 }
 
+/// Whether structured data is written natively rather than as JSON text: TOML has no
+/// `null` nor integers above `i64::MAX`, and a top-level string would read back as JSON text.
+pub fn json_is_native(j: &serde_json::Value) -> bool {
+    fn ok(j: &serde_json::Value) -> bool {
+        use serde_json::Value as J;
+        match j {
+            J::Null => false,
+            J::Number(n) => n.is_f64() || n.as_i64().is_some(),
+            J::Array(a) => a.iter().all(ok),
+            J::Object(m) => m.values().all(ok),
+            J::Bool(_) | J::String(_) => true,
+        }
+    }
+    !j.is_string() && ok(j)
+}
+
 impl Serialize for Value {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let tagged = |s: S, k: &str, v: &dyn erased::Ser| -> Result<S::Ok, S::Error> {
@@ -160,6 +181,7 @@ impl Serialize for Value {
                 let v: Vec<String> = ids.iter().map(ToString::to_string).collect();
                 tagged(s, "refs", &v)
             }
+            Value::Json(j) if json_is_native(j) => tagged(s, "json", j),
             Value::Json(j) => tagged(s, "json", &j.to_string()),
         }
     }
@@ -218,6 +240,28 @@ mod tests {
         let j = serde_json::to_string(&v).expect("serialize");
         let back: Value = serde_json::from_str(&j).expect("deserialize");
         assert_eq!(v, back, "json: {j}");
+    }
+
+    #[test]
+    fn structured_data_native_and_legacy_forms() {
+        let native = Value::Json(serde_json::json!({"points": [[0, 0], [1.5, 2]]}));
+        assert_eq!(
+            serde_json::to_string(&native).unwrap(),
+            r#"{"json":{"points":[[0,0],[1.5,2]]}}"#
+        );
+        // Data TOML cannot hold stays JSON text.
+        for j in [
+            serde_json::json!({"a": null}),
+            serde_json::json!("text"),
+            serde_json::json!([u64::MAX]),
+        ] {
+            let v = Value::Json(j);
+            assert!(serde_json::to_value(&v).unwrap()["json"].is_string());
+            roundtrip(v);
+        }
+        // Files written before the native form still read.
+        let legacy: Value = serde_json::from_str(r#"{"json":"{\"k\":[1,2]}"}"#).unwrap();
+        assert_eq!(legacy, Value::Json(serde_json::json!({"k": [1, 2]})));
     }
 
     #[test]

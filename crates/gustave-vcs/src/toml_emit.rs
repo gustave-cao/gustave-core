@@ -64,13 +64,32 @@ pub(crate) fn inline(v: &J) -> Option<String> {
             format!("[{}]", parts.join(", "))
         }
         J::Object(map) => {
-            let parts: Vec<String> = map
-                .iter()
+            // Sorted keys: TOML readers do not keep key order, so this is the canonical order.
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_key(|(k, _)| k.as_str());
+            let parts: Vec<String> = entries
+                .into_iter()
                 .filter_map(|(k, v)| inline(v).map(|v| format!("{} = {v}", key(k))))
                 .collect();
             format!("{{ {} }}", parts.join(", "))
         }
     })
+}
+
+/// Like [`inline`], but spreads arrays holding tables or arrays over several lines, one
+/// element per line, so that a diff shows which element changed.
+pub(crate) fn multiline(v: &J) -> Option<String> {
+    match v {
+        J::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()) => {
+            let mut s = String::from("[\n");
+            for i in items.iter().filter_map(inline) {
+                s.push_str(&format!("  {i},\n"));
+            }
+            s.push(']');
+            Some(s)
+        }
+        _ => inline(v),
+    }
 }
 
 /// Converts a parsed TOML value back to JSON.

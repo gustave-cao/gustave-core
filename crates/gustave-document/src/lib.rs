@@ -20,4 +20,4 @@ pub use feature::{EvalContext, Feature, FeatureRegistry, Outputs, ParameterFeatu
 pub use object::{Object, ObjectId, ObjectState};
 pub use recompute::RecomputeReport;
 pub use transaction::{Change, Transaction, TransactionRecord};
-pub use value::Value;
+pub use value::{Value, json_is_native};
