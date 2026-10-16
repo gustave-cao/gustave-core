@@ -207,6 +207,63 @@ proptest! {
     }
 }
 
+/// Same inputs as `solved_sketches_satisfy_constraints` (keep both in sync).
+#[allow(clippy::type_complexity)]
+fn sketch_case() -> impl Strategy<Value = (Vec<(f64, f64)>, Vec<(f64, f64)>, Vec<Pick>, f64)> {
+    (
+        prop::collection::vec((-50.0f64..50.0, -50.0f64..50.0), 4..8),
+        prop::collection::vec((-0.2f64..0.2, -0.2f64..0.2), 8),
+        prop::collection::vec(pick(), 1..14),
+        3.0f64..30.0,
+    )
+}
+
+/// Large random campaign over the inputs of `solved_sketches_satisfy_constraints` that does
+/// not stop at the first failure (proptest does) and prints every failing case verbatim.
+/// Run with
+/// `CAMPAIGN_CASES=1000000 CAMPAIGN_SEED=7 cargo test -p gustave-sketch --release --test
+/// properties -- --ignored --nocapture campaign`.
+#[test]
+#[ignore]
+fn campaign_random_sketches() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let cases = env("CAMPAIGN_CASES", 100_000);
+    let seed = env("CAMPAIGN_SEED", 0);
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &bytes);
+    let mut runner = TestRunner::new_with_rng(Config::default(), rng);
+    let strategy = sketch_case();
+    let (mut done, mut failures) = (0u64, 0u64);
+    let t = Instant::now();
+    while done < cases {
+        let (truth, noise, picks, radius) = strategy.new_tree(&mut runner).unwrap().current();
+        if !well_separated(&truth) {
+            continue; // the proptest's `prop_assume!`
+        }
+        done += 1;
+        if let Err(e) = check_random_sketch(&truth, &noise, &picks, radius) {
+            failures += 1;
+            println!(
+                "FAILURE seed {seed} case {done}: truth = {truth:?}; noise = {noise:?}; \
+                 picks = {picks:?}; radius = {radius:?}; error = {e}"
+            );
+        }
+    }
+    println!(
+        "campaign seed {seed}: {done} cases, {failures} failures, {:.1} s",
+        t.elapsed().as_secs_f64()
+    );
+    assert_eq!(failures, 0);
+}
+
 /// Builds a chain of `n` dimensioned rectangles, each with a circle and a point at a
 /// circle/line intersection. About 11 entities and 13 constraints per rectangle; a single
 /// connected component.
@@ -738,14 +795,13 @@ fn regression_point_line_flip_small_sketch() {
     check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
 }
 
-/// Known limitation: point 2 starts 0.05 mm on the wrong side of line 3 (requested
-/// 0.038 mm) with a signed angle between the nearly collinear lines 2 and 3, and both line
-/// ends perturbed by ~0.25 mm (about 6x the feature size). The two equations are nearly
-/// dependent (`distance ≈ length · sin(angle)`), so the only direction the linearisation
-/// offers is a long, accurately predicted descent away from the ground truth towards a
-/// spurious minimum; even a start reflected onto the correct side follows it.
+/// Regression (formerly a known limitation): point 2 starts 0.05 mm on the wrong side of
+/// line 3 (requested 0.038 mm) with a signed angle between the nearly collinear lines 2 and 3.
+/// Every descent collapses line 3 (point 3 slides onto point 0), where the point-line
+/// distance ends up on its *correct* side while the angle stays wrong; branch recovery then
+/// forced the sign opposite to that stall point, i.e. the wrong one. Forcing the sign
+/// opposite to the start's solves it at once, 0.17 mm away from the start.
 #[test]
-#[ignore = "known limitation: start outside the basin of a near-degenerate solution"]
 fn regression_point_line_flip_two_constraints() {
     let truth = [
         (42.442894861470656, -39.931963546096455),
@@ -758,4 +814,80 @@ fn regression_point_line_flip_two_constraints() {
     noise[3] = (0.19166416959737145, -0.15865468536629515);
     let picks = [Pick::Angle(6, 3), Pick::HDist(4, 4), Pick::PointLine(6, 3)];
     check_random_sketch(&truth, &noise, &picks, 3.0).unwrap();
+}
+
+/// Regression (`campaign_random_sketches`, seed 34, case 119996): three point-line distances
+/// and an angle on four points; every descent from the start (and every branch-recovery
+/// restart) stalls at a near-tangency where the angle residual stays at 2.3e-5. Solved by
+/// the global multi-start fallback.
+#[test]
+fn regression_campaign_a() {
+    let truth = [
+        (41.190603149454645, 8.49626294896281),
+        (40.015130427518955, -1.5044891735490136),
+        (-22.75568049642023, 15.435894432952155),
+        (44.40637345622027, -7.063165579788668),
+    ];
+    let noise = [
+        (-0.05869402499251651, -0.05169836098749203),
+        (0.14007119343459098, -0.10970747607283862),
+        (-0.04678832209985982, 0.08838386864625927),
+        (-0.10182594615319379, 0.11786829831247131),
+        (-0.171532945661702, -0.022389416746333417),
+        (-0.19183717949795875, 0.06277913120229714),
+        (-0.17996908581622048, -0.18474445410081378),
+        (0.1805405337715411, -0.10883060649627602),
+    ];
+    let picks = [
+        Pick::HDist(7, 6),
+        Pick::HDist(2, 0),
+        Pick::Angle(6, 0),
+        Pick::PointLine(1, 0),
+        Pick::OnCircle,
+        Pick::VDist(1, 2),
+        Pick::OnCircle,
+        Pick::PointLine(4, 1),
+        Pick::PointLine(5, 3),
+        Pick::PointLine(6, 4),
+        Pick::OnCircle,
+    ];
+    check_random_sketch(&truth, &noise, &picks, 8.032550530169425).unwrap();
+}
+
+/// Regression (`campaign_random_sketches`, seed 7, case 2208): point 1 is at distance 80.964
+/// from point 2 and at distance 80.959 from line 2 (which starts at point 2), i.e. almost at
+/// the foot of the perpendicular: a fold where the two positions of the point merge. Descents from the start
+/// end on the fold (residual 3.4e-3, angle unsatisfied). Solved by the global multi-start
+/// fallback.
+#[test]
+fn regression_campaign_b() {
+    let truth = [
+        (35.58726469678528, -2.7613164551147125),
+        (30.019536698988123, -36.677395514749946),
+        (10.503582856484902, 41.899369552051105),
+        (19.15332852361538, 43.94302817987316),
+    ];
+    let noise = [
+        (-0.0015776325579748708, 0.023198800551915703),
+        (-0.09897697423510719, -0.0046313375069758946),
+        (0.14148978870390852, -0.13883713513687715),
+        (-0.07348200936222286, 0.14022383814785355),
+        (-0.1016759658731575, -0.16176231143867992),
+        (0.15972385576071688, 0.1307706048327125),
+        (0.1048310731304096, -0.049202419306742365),
+        (-0.08196091546678944, -0.10084117520986742),
+    ];
+    let picks = [
+        Pick::PointLine(2, 1),
+        Pick::HDist(0, 7),
+        Pick::VDist(2, 3),
+        Pick::Distance(0, 6),
+        Pick::PointLine(5, 6),
+        Pick::Angle(5, 4),
+        Pick::Distance(1, 6),
+        Pick::HDist(0, 3),
+        Pick::OnCircle,
+        Pick::Angle(3, 4),
+    ];
+    check_random_sketch(&truth, &noise, &picks, 8.555659212024668).unwrap();
 }

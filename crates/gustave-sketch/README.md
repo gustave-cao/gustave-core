@@ -29,9 +29,12 @@ QR de Householder) ; aucun code tiers sous licence GPL n'a été consulté.
    norme minimale fait bouger le moins possible la géométrie sous-contrainte.
    Une composante bloquée passe par une **récupération de branche** (redémarrages sur
    l'autre branche des équations non signées, points réfléchis ou symétrisés,
-   « tunnel » depuis une quasi-solution) puis, si elle est réellement incohérente, par
-   l'**isolement du conflit** (re-résolution des seules équations indépendantes, pour que
-   seules les contraintes en conflit restent non satisfaites).
+   « tunnel » depuis une quasi-solution ; le signe forcé d'une équation non signée est
+   l'opposé de celui du point de blocage **et**, s'il diffère, l'opposé de celui du départ),
+   puis par un **repli global multi-départs** (ci-dessous) et, seulement si tout cela
+   échoue et qu'elle est réellement incohérente, par l'**isolement du conflit**
+   (re-résolution des seules équations indépendantes, pour que seules les contraintes en
+   conflit restent non satisfaites).
 4. La QR est « ordonnée » : les équations sont traitées dans l'ordre d'ajout et une
    équation dépendante des précédentes est écartée. C'est donc la dernière contrainte
    ajoutée qui est signalée redondante/conflictuelle. Le profil des colonnes est suivi :
@@ -44,6 +47,37 @@ QR de Householder) ; aucun code tiers sous licence GPL n'a été consulté.
    exactes (linéarisées), objectif « point = cible » au sens des moindres carrés dans le
    noyau des contraintes dures, puis reprojection sur la variété des contraintes.
 
+### Repli global multi-départs
+
+Quand la descente locale et la récupération de branche ont échoué, une solution existe en
+général tout près du départ (l'utilisateur a un peu bougé la géométrie, ou modifié une
+cote), mais le départ est hors de son bassin d'attraction : de l'autre côté d'un **pli**
+du système (deux branches de solutions qui se rejoignent, p. ex. un point presque au pied
+de la perpendiculaire à une droite) ou du coin d'une équation non signée ; toute descente
+aboutit alors à un minimum parasite de `‖r‖²`.
+
+`Solver::global_search` relance la résolution locale prudente (petite région de confiance)
+depuis `x₀ + ρ_k u_k`, où `u_k` est le `k`-ième point de la suite à discrépance faible de
+Kronecker (récurrence additive `frac(k α)`, `α_i = φ_n^{-i}`, `φ_n` racine positive de
+`x^{n+1} = x + 1`) ramené à `[-1, 1]ⁿ`, et où le rayon `ρ_k` croît géométriquement de
+0,5 % à 100 % de l'échelle de longueur de la composante (64 départs). Les directions
+quasi aléatoires couvrent uniformément tous les orthants, donc toutes les combinaisons de
+choix de branche ; les rayons croissants font que la première solution trouvée est proche
+du départ. Un départ prometteur est mené à terme puis peut « tunneler », comme dans la
+récupération de branche. Le repli est **déterministe** (même entrée ⇒ même résultat) et
+borné par un budget de travail en itérations × inconnues² : il ne coûte rien aux esquisses
+bien posées (il ne s'exécute qu'en cas d'échec) et ne s'applique pas aux grosses
+composantes (au-delà d'environ 70 inconnues), ce qui préserve le temps de diagnostic d'une
+grande esquisse en conflit. Une composante n'est déclarée en conflit qu'après l'échec de ce
+repli, et l'analyse de rang/cohérence au point final désigne les contraintes en cause.
+
+Pourquoi pas une homotopie de Newton `H(x, t) = r(x) − (1 − t) r(x₀)` ? Dans le cas réel
+elle n'est pas globalement convergente : sur le cas résiduel historique (distance
+point-droite + angle entre droites presque colinéaires), l'ensemble des solutions de
+`H(·, t)` est vide pour un intervalle de `t` (l'angle impose `θ(t)`, qui passe par 0 alors
+que la distance exige `|u| sin θ(t) ≠ 0`) et le chemin part à l'infini, même sur le système
+signé correct.
+
 Tangence au point de jonction : si un arc partage une extrémité avec la droite (ou l'autre
 arc), la tangence est exprimée en ce point (rayon ⟂ droite, ou centres alignés), ce qui
 évite la racine double de la forme « distance = rayon ».
@@ -51,18 +85,34 @@ arc), la tangence est exprimée en ce point (rayon ⟂ droite, ou centres align�
 ## Performances
 
 Esquisse de 198 entités / 233 contraintes en une seule composante : ≈ 2,2 ms en release ;
-la même avec une cote en conflit (diagnostic complet) : ≈ 150–190 ms
+la même avec une cote en conflit (diagnostic complet) : ≈ 200 ms (le repli global ne
+s'applique pas à une composante de cette taille)
 (`cargo test -p gustave-sketch --release -- --ignored --nocapture timing`).
+
+## Validation (test de propriétés)
+
+`tests/properties.rs` : esquisses aléatoires dont les cotes sont mesurées sur une
+configuration « vérité », départ = vérité + bruit ≤ 0,2 mm par coordonnée, résolution
+exigée à 1e-9 sans conflit signalé. Le test ignoré `campaign_random_sketches` tire les mêmes
+entrées sans s'arrêter au premier échec et imprime chaque cas fautif
+(`CAMPAIGN_CASES=250000 CAMPAIGN_SEED=7 cargo test -p gustave-sketch --release --test
+properties -- --ignored --nocapture campaign`).
+
+| Version | Cas | Échecs |
+|---|---|---|
+| Avant (récupération de branche seule) | 10 M (graines 1–40) | 26 (≈ 1 / 385 000) |
+| + choix du signe forcé corrigé | 10 M (graines 1–40) | 2 |
+| + repli global multi-départs | 45 M (campagne : graines 1–160 ; proptest : 25 × 200 000, graines 5001–5025) | 0 |
+
+Coût : débit du test de propriétés ≈ 84 µs/cas contre 82 µs avant (les replis ne
+s'exécutent qu'en cas d'échec) ; esquisse de 198 entités inchangée.
 
 ## Limites connues
 
-- Solveur local : un départ situé sur une autre branche que la solution voulue (point
-  de l'autre côté d'une droite alors que la cote est plus petite que le bruit, triangle
-  retourné…) est en général récupéré, mais pas toujours. Cas résiduel identifié (≈ 1 cas
-  sur 600 000 du test de propriétés) : `PointLineDistance(p, L)` combinée à un `Angle`
-  entre `L` et une droite passant par `p`, quand ces droites sont presque colinéaires
-  (les deux équations sont alors presque dépendantes) ; voir les tests ignorés de
-  `tests/properties.rs`.
+- Solveur local avec replis : le repli global est heuristique (multi-départs bornés), pas
+  une méthode à convergence prouvée ; un cas extrême (départ très loin de toute solution,
+  grosse composante au-delà du budget) peut encore être déclaré en conflit à tort. Aucun
+  échec connu sur le test de propriétés (voir ci-dessus).
 - Algèbre linéaire dense (avec exploitation du profil) : une contrainte qui relie la toute
   première géométrie à la toute dernière élargit la bande et augmente le coût ; le
   diagnostic d'une grande esquisse en conflit coûte quelques centaines de millisecondes.

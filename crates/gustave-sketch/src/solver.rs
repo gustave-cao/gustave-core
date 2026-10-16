@@ -22,7 +22,9 @@
 //!      no longer decreases (less than 1 % over 10 steps).
 //! 4. A stalled component goes through *branch recovery* (restarts on the other branch of
 //!    unsigned equations, mirrored or reflected points, tunnelling from near-solutions; see
-//!    `Solver::recover_branch`) and, if it is really inconsistent, *conflict isolation*
+//!    `Solver::recover_branch`), then through a deterministic *global multi-start* around
+//!    the initial configuration (quasi-random Kronecker directions, growing radii; see
+//!    `Solver::global_search`) and, only if all of that fails, *conflict isolation*
 //!    (re-solving the independent equations only, so that exactly the conflicting
 //!    constraints are left unsatisfied). Consistency is always re-checked at the final point.
 //! 5. After the solve the Jacobian is factorised once more to obtain the rank (hence the
@@ -202,6 +204,18 @@ const RESTART_ITERATIONS: usize = 25;
 /// Initial trust radius of branch-recovery restarts, relative to a normal solve.
 const RESTART_RADIUS_FACTOR: f64 = 0.1;
 
+/// Work budget of the global multi-start fallback per component, in Newton iterations ×
+/// unknowns² (≈ 2000 iterations for 16 unknowns; none beyond ≈ 70 unknowns).
+const GLOBAL_WORK_BUDGET: usize = 512_000;
+
+/// Number of starts of the global multi-start fallback.
+const GLOBAL_STARTS: usize = 64;
+
+/// Smallest and largest perturbation radius of the global fallback, relative to the length
+/// scale of the component.
+const GLOBAL_MIN_RADIUS: f64 = 0.005;
+const GLOBAL_MAX_RADIUS: f64 = 1.0;
+
 /// Relative rank threshold used when computing Newton steps (see `Solver::solve_hard`).
 const STEP_RANK_TOLERANCE: f64 = 1e-12;
 
@@ -368,6 +382,23 @@ fn lm_solve(jjt: &Mat, jt: &Mat, r: &[f64], lam: f64) -> Option<Vec<f64>> {
         }
     }
     Some(dx)
+}
+
+/// Coefficients `α_i = φ_n^{-i}` (`i = 1..=n`) of the additive recurrence low-discrepancy
+/// sequence `u_k = frac(k α)` in dimension `n`, where `φ_n` is the unique positive root of
+/// `x^{n+1} = x + 1` (generalised golden ratio; Roberts' R_n sequence).
+fn kronecker_coefficients(n: usize) -> Vec<f64> {
+    let mut phi = 2.0f64;
+    for _ in 0..64 {
+        phi = (1.0 + phi).powf(1.0 / (n as f64 + 1.0));
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut a = 1.0;
+    for _ in 0..n {
+        a /= phi;
+        out.push(a);
+    }
+    out
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -713,7 +744,10 @@ impl Solver<'_> {
     /// restarted from the initial values on the other branch: the point of an unsigned
     /// point-line equation is reflected across its line; a careful restart (small trust
     /// region) is tried without branch change; unsigned equations get their
-    /// sign forced to the opposite of the stalled one (then are re-solved unsigned), for
+    /// sign forced to the opposite of the stall point's (and, when it differs, to the
+    /// opposite of the start's: the stall point can be on the right branch of that equation
+    /// after another equation dragged the geometry into a degenerate valley), then are
+    /// re-solved unsigned, for
     /// every subset of the candidates when there are few of them; distance equations get their moving end point mirrored
     /// about the other end along x, then along y. A restart that ends at a near-solution or
     /// clearly improves on the stall point is allowed to finish, then to tunnel. Restarts stop after an iteration budget that
@@ -755,16 +789,30 @@ impl Solver<'_> {
                     .iter()
                     .any(|p| touched.contains(&p.0))
         });
+        let mut start = x.to_vec();
+        for (&p, &v) in comp.params.iter().zip(initial) {
+            start[p] = v;
+        }
+        let sign_of = |a: f64| if a >= 0.0 { 1.0 } else { -1.0 };
         let mut flips: Vec<(usize, f64)> = Vec::new();
         let mut reflects: Vec<Restart> = Vec::new();
         let mut mirrors: Vec<Restart> = Vec::new();
         for i in unsat.iter().copied().chain(neighbours) {
-            if let Some(arg) = self.sys.abs_arg(i, x) {
-                let sign = if arg >= 0.0 { -1.0 } else { 1.0 };
-                flips.push((i, sign));
+            if let (Some(arg), Some(arg0)) = (self.sys.abs_arg(i, x), self.sys.abs_arg(i, &start)) {
+                // The branch opposite to the stall point is the usual suspect. But the stall
+                // point may sit on the right branch of this equation while another (signed)
+                // equation drove the geometry into a degenerate valley: then the branch
+                // opposite to the *start* is the one to force (both are tried).
+                let (s_stall, s_init) = (sign_of(arg), sign_of(arg0));
+                flips.push((i, -s_stall));
+                if s_init != s_stall {
+                    flips.push((i, -s_init));
+                }
                 if let Some((p, _, _)) = self.sys.point_and_line(i) {
                     if self.sys.col[p.0] != NO_COL && self.sys.col[p.1] != NO_COL {
-                        reflects.push(Restart::Reflect(i, sign));
+                        // The reflected start lies on the side opposite to the start: force
+                        // that side during the first solve.
+                        reflects.push(Restart::Reflect(i, -s_init));
                     }
                 }
             }
@@ -800,15 +848,29 @@ impl Solver<'_> {
             let mut masks: Vec<u32> = (1..(1u32 << k)).collect();
             masks.sort_by_key(|m| m.count_ones());
             for m in masks {
-                let set = (0..k)
+                let set: Vec<(usize, f64)> = (0..k)
                     .filter(|b| m & (1 << b) != 0)
                     .map(|b| flips[b])
                     .collect();
+                // Skip sets forcing both signs on the same equation.
+                if set
+                    .iter()
+                    .enumerate()
+                    .any(|(a, f)| set[..a].iter().any(|g| g.0 == f.0))
+                {
+                    continue;
+                }
                 restarts.push(Restart::Signs(set));
             }
         } else {
             restarts.extend(flips.iter().map(|&f| Restart::Signs(vec![f])));
-            restarts.push(Restart::Signs(flips.clone()));
+            let mut all: Vec<(usize, f64)> = Vec::new();
+            for &f in &flips {
+                if !all.iter().any(|g| g.0 == f.0) {
+                    all.push(f);
+                }
+            }
+            restarts.push(Restart::Signs(all));
         }
         restarts.extend(mirrors);
         restarts.truncate(MAX_TRIES);
@@ -856,6 +918,65 @@ impl Solver<'_> {
                 && (promising || self.near_solution(comp, &trial, len_scale))
             {
                 self.solve_hard(comp, &mut trial);
+                let mut extra = TUNNEL_ITERATION_BUDGET.min(budget.max(8));
+                self.tunnel(comp, &mut trial, len_scale, &mut extra);
+            }
+            if self.satisfied(comp, &trial) {
+                x.copy_from_slice(&trial);
+                return;
+            }
+            if budget == 0 {
+                return;
+            }
+        }
+    }
+
+    /// Global fallback: deterministic multi-start around the initial configuration.
+    ///
+    /// Runs only when the local solve and branch recovery both failed. A satisfiable
+    /// configuration typically exists close to the start (the user moved the geometry a bit,
+    /// or dimensions were edited), but the start lies outside its basin of attraction: on
+    /// the far side of a fold of the system (two solution branches merging, e.g. a point
+    /// at nearly the foot of a perpendicular), or of a kink of an unsigned equation, so every
+    /// descent from it ends on a spurious local minimum of `‖r‖²`.
+    ///
+    /// The search restarts the careful local solve from `initial + ρ_k u_k`, where `u_k`
+    /// is the `k`-th point of the additive recurrence (Kronecker) low-discrepancy sequence
+    /// of the component's dimension, mapped to `[-1, 1]ⁿ`, and the radius `ρ_k` grows
+    /// geometrically from `GLOBAL_MIN_RADIUS` to `GLOBAL_MAX_RADIUS` times the length
+    /// scale. The quasi-random directions cover every orthant (hence every combination of
+    /// branch choices) evenly; growing radii make the first solution found close to the
+    /// start. Each restart that gets close is finished and may tunnel, as in branch
+    /// recovery. Deterministic (same input, same output); bounded by a work budget, so large
+    /// components (whose iterations are expensive) get few or no restarts.
+    fn global_search(&self, comp: &Component, initial: &[f64], x: &mut [f64]) {
+        let n = comp.params.len();
+        if self.opts.max_iterations == 0 || n == 0 || self.satisfied(comp, x) {
+            return;
+        }
+        let mut budget = GLOBAL_WORK_BUDGET / (n * n).max(1);
+        if budget < 4 * RESTART_ITERATIONS {
+            return;
+        }
+        let initial_scale = 1.0 + initial.iter().fold(0.0f64, |a, &v| a.max(v.abs()));
+        let len_scale = Self::initial_radius(initial_scale);
+        let stall_rmax = max_abs(&self.sys.residuals(&comp.hard, x));
+        let alpha = kronecker_coefficients(n);
+        let growth = (GLOBAL_MAX_RADIUS / GLOBAL_MIN_RADIUS).powf(1.0 / GLOBAL_STARTS as f64);
+        let mut trial = x.to_vec();
+        for k in 1..=GLOBAL_STARTS {
+            let rho = len_scale * GLOBAL_MIN_RADIUS * growth.powi(k as i32);
+            for ((&p, &v), a) in comp.params.iter().zip(initial).zip(&alpha) {
+                let u = (0.5 + k as f64 * a).fract();
+                trial[p] = v + rho * (2.0 * u - 1.0);
+            }
+            self.restart_solve(comp, &mut trial, &mut budget);
+            let promising = max_abs(&self.sys.residuals(&comp.hard, &trial)) <= 1e-2 * stall_rmax;
+            if !self.satisfied(comp, &trial)
+                && (promising || self.near_solution(comp, &trial, len_scale))
+            {
+                let used = self.solve_hard(comp, &mut trial).iterations;
+                budget = budget.saturating_sub(used);
                 let mut extra = TUNNEL_ITERATION_BUDGET.min(budget.max(8));
                 self.tunnel(comp, &mut trial, len_scale, &mut extra);
             }
@@ -1203,6 +1324,7 @@ impl Sketch {
             let out = solver.solve_hard(comp, &mut x);
             iterations = iterations.max(out.iterations);
             solver.recover_branch(comp, &initial, &mut x);
+            solver.global_search(comp, &initial, &mut x);
             solver.isolate_conflicts(comp, &mut x);
             let n = comp.params.len();
             let scale = solver.scale(comp, &x);
