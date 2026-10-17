@@ -1,0 +1,181 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Gustave object file (schema version 1)",
+  "description": "One object of a `.gustaveproj/` folder: `objects/<uuid>.toml`. Specification: gustave-spec/format/gustave-v1.md §1, §2, §4.",
+  "type": "object",
+  "required": [
+    "id",
+    "kind",
+    "name"
+  ],
+  "properties": {
+    "id": {
+      "description": "Stable identifier; also the file name (`objects/<id>.toml`).",
+      "allOf": [
+        {
+          "$ref": "#/definitions/ObjectId"
+        }
+      ]
+    },
+    "kind": {
+      "description": "Kind, dotted namespace (`core.parameter`, `sketch.sketch`, `design.extrude`…).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$"
+    },
+    "name": {
+      "description": "Unique name in the document, used in expressions.",
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
+    },
+    "suppressed": {
+      "description": "Suppressed objects are kept but not evaluated (omitted when false).",
+      "default": false,
+      "type": "boolean"
+    },
+    "inputs": {
+      "description": "Explicit dependencies, in addition to references found in properties (omitted when empty).",
+      "default": [],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/ObjectId"
+      }
+    },
+    "props": {
+      "description": "Typed properties, one per line, in document order.",
+      "default": {},
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/Value"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "ObjectId": {
+      "description": "Object identifier (UUID, version 7 for new objects).",
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "Value": {
+      "description": "Typed property value, canonical form (gustave-v1 §2). Native values for booleans, integers, reals, texts and lists; single-key tables for the other types.",
+      "anyOf": [
+        {
+          "title": "bool",
+          "type": "boolean"
+        },
+        {
+          "title": "int",
+          "type": "integer"
+        },
+        {
+          "title": "real",
+          "description": "Dimensionless real (written with a decimal point).",
+          "type": "number"
+        },
+        {
+          "title": "text",
+          "type": "string"
+        },
+        {
+          "title": "list",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Value"
+          }
+        },
+        {
+          "title": "quantity",
+          "description": "Quantity: `<value> <unit expression>` (written in base units: mm, kg, s, A, K, mol, cd, rad; any known unit is read).",
+          "type": "object",
+          "required": [
+            "quantity"
+          ],
+          "properties": {
+            "quantity": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "title": "expr",
+          "description": "Parametric expression (gustave-expr language).",
+          "type": "object",
+          "required": [
+            "expr"
+          ],
+          "properties": {
+            "expr": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "title": "text",
+          "description": "Explicit text (read only; written as a plain string).",
+          "type": "object",
+          "required": [
+            "text"
+          ],
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "title": "ref",
+          "description": "Reference to an object.",
+          "type": "object",
+          "required": [
+            "ref"
+          ],
+          "properties": {
+            "ref": {
+              "$ref": "#/definitions/ObjectId"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "title": "refs",
+          "description": "References to objects.",
+          "type": "object",
+          "required": [
+            "refs"
+          ],
+          "properties": {
+            "refs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ObjectId"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "title": "json",
+          "description": "Structured data: native table/array/scalar, or JSON text (string) for data the text format cannot hold (null, integers above 2^63-1).",
+          "type": "object",
+          "required": [
+            "json"
+          ],
+          "properties": {
+            "json": {
+              "not": {
+                "type": "null"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

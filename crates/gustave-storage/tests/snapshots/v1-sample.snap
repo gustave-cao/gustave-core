@@ -1,0 +1,103 @@
+{
+  "meta": {
+    "id": "019b76da-a800-7000-bfff-ffffffffffff",
+    "title": "Support moteur",
+    "schema_version": 1,
+    "length_unit": "mm",
+    "angle_unit": "deg"
+  },
+  "objects": [
+    {
+      "id": "019b76da-a800-7000-8000-000000000000",
+      "kind": "core.parameter",
+      "name": "width",
+      "props": {
+        "value": {
+          "expr": "80 mm"
+        }
+      },
+      "inputs": [],
+      "suppressed": false
+    },
+    {
+      "id": "019b76da-a800-7000-8000-000000000001",
+      "kind": "core.parameter",
+      "name": "height",
+      "props": {
+        "value": {
+          "expr": "width / 2 + 3 mm"
+        }
+      },
+      "inputs": [],
+      "suppressed": false
+    },
+    {
+      "id": "019b76da-a800-7000-8000-000000000002",
+      "kind": "design.box",
+      "name": "Box1",
+      "props": {
+        "width": {
+          "ref": "019b76da-a800-7000-8000-000000000000"
+        },
+        "height": {
+          "quantity": "12.5 mm"
+        },
+        "depth": {
+          "expr": "height * 2"
+        },
+        "visible": true,
+        "count": 3,
+        "ratio": 0.5,
+        "note": "é – ünïcode \"quoted\"",
+        "both": {
+          "refs": [
+            "019b76da-a800-7000-8000-000000000000",
+            "019b76da-a800-7000-8000-000000000001"
+          ]
+        },
+        "list": [
+          1,
+          0.25,
+          "x"
+        ],
+        "data": {
+          "json": {
+            "points": [
+              [
+                0,
+                0
+              ],
+              [
+                1,
+                2
+              ]
+            ],
+            "closed": false
+          }
+        },
+        "nulls": {
+          "json": "{\"a\":null}"
+        }
+      },
+      "inputs": [],
+      "suppressed": false
+    },
+    {
+      "id": "019b76da-a800-7000-8000-000000000003",
+      "kind": "design.fillet",
+      "name": "Fillet1",
+      "props": {
+        "radius": {
+          "quantity": "2.0 mm"
+        },
+        "target": {
+          "ref": "019b76da-a800-7000-8000-000000000002"
+        }
+      },
+      "inputs": [
+        "019b76da-a800-7000-8000-000000000001"
+      ],
+      "suppressed": true
+    }
+  ]
+}

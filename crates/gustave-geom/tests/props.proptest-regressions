@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc efabba0e1b93f956abfa00fbed107db4c15c5e6bf5fabde4efb34312b0ef1f19 # shrinks to c = Polyline(Polyline2 { vertices: [Point2 { x: 0.0, y: 0.0 }, Point2 { x: 0.0, y: 93.09803709788778 }], bulges: [0.0, 0.0], closed: true }), t = 0.0

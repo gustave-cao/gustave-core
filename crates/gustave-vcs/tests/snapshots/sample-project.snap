@@ -1,0 +1,63 @@
+# project.toml
+# Gustave project — https://github.com/gustave-cad
+[document]
+id = "019b76da-a800-7000-bfff-ffffffffffff"
+title = "Support moteur"
+schema_version = 1
+length_unit = "mm"
+angle_unit = "deg"
+
+# Object order (one id per line)
+order = [
+  "019b76da-a800-7000-8000-000000000000", # width
+  "019b76da-a800-7000-8000-000000000001", # height
+  "019b76da-a800-7000-8000-000000000002", # Box1
+  "019b76da-a800-7000-8000-000000000003", # Fillet1
+]
+
+# objects/019b76da-a800-7000-8000-000000000000.toml
+id = "019b76da-a800-7000-8000-000000000000"
+kind = "core.parameter"
+name = "width"
+
+[props]
+value = { expr = "80 mm" }
+
+# objects/019b76da-a800-7000-8000-000000000001.toml
+id = "019b76da-a800-7000-8000-000000000001"
+kind = "core.parameter"
+name = "height"
+
+[props]
+value = { expr = "width / 2 + 3 mm" }
+
+# objects/019b76da-a800-7000-8000-000000000002.toml
+id = "019b76da-a800-7000-8000-000000000002"
+kind = "design.box"
+name = "Box1"
+
+[props]
+width = { ref = "019b76da-a800-7000-8000-000000000000" }
+height = { quantity = "12.5 mm" }
+depth = { expr = "height * 2" }
+visible = true
+count = 3
+ratio = 0.5
+note = "é – ünïcode \"quoted\""
+both = { refs = ["019b76da-a800-7000-8000-000000000000", "019b76da-a800-7000-8000-000000000001"] }
+list = [1, 0.25, "x"]
+data = { json = { closed = false, points = [[0, 0], [1, 2]] } }
+nulls = { json = "{\"a\":null}" }
+
+# objects/019b76da-a800-7000-8000-000000000003.toml
+id = "019b76da-a800-7000-8000-000000000003"
+kind = "design.fillet"
+name = "Fillet1"
+suppressed = true
+inputs = [
+  "019b76da-a800-7000-8000-000000000001",
+]
+
+[props]
+radius = { quantity = "2.0 mm" }
+target = { ref = "019b76da-a800-7000-8000-000000000002" }

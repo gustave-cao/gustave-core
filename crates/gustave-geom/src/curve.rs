@@ -27,7 +27,22 @@ pub struct Circle2 {
     pub radius: f64,
 }
 
+/// Angular tolerance (radians) used to recognise a zero or full-turn sweep.
+pub const SWEEP_EPS: f64 = 1e-12;
+
 /// A circular arc, counter-clockwise from `start_angle` to `end_angle`.
+///
+/// The geometry of an arc is always described counter-clockwise; the traversal direction
+/// is carried by the curve: [`Curve2::Arc`] runs counter-clockwise from `start_angle` to
+/// `end_angle`, [`Curve2::ArcCw`] runs clockwise from `end_angle` back to `start_angle`.
+///
+/// # Sweep convention
+///
+/// Let `d = end_angle - start_angle` (raw, not normalized):
+/// - `|d| ≤ SWEEP_EPS` → **null arc**, sweep `0` (a single point, e.g. `start == end`);
+/// - `d` is (within `SWEEP_EPS`) a non-zero multiple of `2π` → **full circle**, sweep `2π`
+///   (build one with [`Arc2::full_circle`]);
+/// - otherwise the sweep is `d` normalized into `(0, 2π)`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Arc2 {
     /// Centre.
@@ -41,10 +56,47 @@ pub struct Arc2 {
 }
 
 impl Arc2 {
-    /// Counter-clockwise sweep in `(0, 2π]`.
+    /// Full circle starting (and ending) at `start_angle`, as an arc of sweep `2π`.
+    pub fn full_circle(center: Point2, radius: f64, start_angle: f64) -> Arc2 {
+        Arc2 {
+            center,
+            radius,
+            start_angle,
+            end_angle: start_angle + TAU,
+        }
+    }
+
+    /// Counter-clockwise sweep in `[0, 2π]` (see the type-level sweep convention):
+    /// `0` for a null arc (`start_angle == end_angle`), `2π` for a full circle.
     pub fn sweep(&self) -> f64 {
-        let s = norm_angle(self.end_angle - self.start_angle);
-        if s == 0.0 { TAU } else { s }
+        let d = self.end_angle - self.start_angle;
+        if !d.is_finite() {
+            return 0.0;
+        }
+        if d.abs() <= SWEEP_EPS {
+            return 0.0;
+        }
+        let s = norm_angle(d);
+        if s <= SWEEP_EPS || s >= TAU - SWEEP_EPS {
+            TAU
+        } else {
+            s
+        }
+    }
+
+    /// `true` if the arc covers a whole turn (sweep `2π`).
+    pub fn is_full_circle(&self) -> bool {
+        self.sweep() == TAU
+    }
+
+    /// `true` if the arc has a zero sweep (degenerate, a single point).
+    pub fn is_null(&self) -> bool {
+        self.sweep() == 0.0
+    }
+
+    /// Point of the arc's circle in direction `angle`.
+    pub fn point_at_angle(&self, angle: f64) -> Point2 {
+        self.center + Vec2::new(angle.cos(), angle.sin()) * self.radius
     }
 
     /// Returns `true` if the direction `angle` lies within the arc's sweep.
@@ -120,15 +172,27 @@ pub fn bulge_to_arc(a: Point2, b: Point2, bulge: f64) -> Option<Arc2> {
 }
 
 /// Any supported 2D curve.
+///
+/// Every curve has a traversal direction (parameter `t` from `0` to `1`): circles run
+/// counter-clockwise from angle `0`, [`Curve2::Arc`] counter-clockwise, [`Curve2::ArcCw`]
+/// clockwise. [`Curve2::reversed`] is exact for every variant.
+///
+/// The enum is `#[non_exhaustive]`: new curve kinds (ellipses…) will be added; match with a
+/// wildcard arm.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Curve2 {
     /// Line segment.
     Line(Line2),
     /// Circle.
     Circle(Circle2),
-    /// Arc.
+    /// Arc traversed counter-clockwise, from `start_angle` to `end_angle`.
     Arc(Arc2),
+    /// Arc traversed **clockwise**, from `end_angle` back to `start_angle`. The geometry is
+    /// the same as `Arc` (the arc's angles still describe it counter-clockwise); only the
+    /// direction differs. This is what [`Curve2::reversed`] returns for an arc.
+    ArcCw(Arc2),
     /// Bulge polyline.
     Polyline(Polyline2),
     /// NURBS curve.
@@ -136,38 +200,59 @@ pub enum Curve2 {
 }
 
 impl Curve2 {
+    /// Clockwise arc from direction `from_angle` to direction `to_angle` (a
+    /// [`Curve2::ArcCw`] whose counter-clockwise description runs `to_angle → from_angle`).
+    pub fn arc_cw(center: Point2, radius: f64, from_angle: f64, to_angle: f64) -> Curve2 {
+        Curve2::ArcCw(Arc2 {
+            center,
+            radius,
+            start_angle: to_angle,
+            end_angle: from_angle,
+        })
+    }
+
     /// Point at normalized parameter `t ∈ [0, 1]`.
+    ///
+    /// For polylines this is `O(n)` per call (arc-length parameterization); to query many
+    /// points use [`Curve2::sampler`] (`O(log n)` per point after an `O(n)` setup).
     pub fn point_at(&self, t: f64) -> Point2 {
-        let t = t.clamp(0.0, 1.0);
+        match self {
+            Curve2::Polyline(p) => p.param().point_at(t),
+            _ => self.point_at_simple(t),
+        }
+    }
+
+    /// `point_at` for every variant but polylines (all `O(1)` except NURBS).
+    fn point_at_simple(&self, t: f64) -> Point2 {
+        let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
         match self {
             Curve2::Line(l) => l.start.lerp(l.end, t),
             Curve2::Circle(c) => {
                 let a = TAU * t;
                 c.center + Vec2::new(a.cos(), a.sin()) * c.radius
             }
-            Curve2::Arc(a) => {
-                let ang = a.start_angle + a.sweep() * t;
-                a.center + Vec2::new(ang.cos(), ang.sin()) * a.radius
-            }
-            Curve2::Polyline(p) => {
-                let n = p.segment_count();
-                if n == 0 {
-                    return p.vertices.first().copied().unwrap_or(Point2::ORIGIN);
-                }
-                let lengths: Vec<f64> = (0..n).map(|i| p.segment_length(i)).collect();
-                let total: f64 = lengths.iter().sum();
-                let mut target = t * total;
-                for (i, l) in lengths.iter().enumerate() {
-                    if target <= *l || i == n - 1 {
-                        return p
-                            .segment_point(i, if *l > 0.0 { (target / l).min(1.0) } else { 0.0 });
-                    }
-                    target -= l;
-                }
-                p.vertices[0]
-            }
+            Curve2::Arc(a) => a.point_at_angle(a.start_angle + a.sweep() * t),
+            Curve2::ArcCw(a) => a.point_at_angle(a.start_angle + a.sweep() * (1.0 - t)),
+            Curve2::Polyline(p) => p.param().point_at(t),
             Curve2::Nurbs(n) => n.point_at(n.domain().0 + (n.domain().1 - n.domain().0) * t),
         }
+    }
+
+    /// Precomputes what repeated [`Curve2::point_at`] queries need (cumulative segment
+    /// lengths for polylines). The sampler returns exactly the same points as `point_at`.
+    pub fn sampler(&self) -> CurveSampler<'_> {
+        CurveSampler {
+            curve: self,
+            polyline: match self {
+                Curve2::Polyline(p) => Some(p.param()),
+                _ => None,
+            },
+        }
+    }
+
+    /// `true` if the curve is traversed clockwise (only [`Curve2::ArcCw`]).
+    pub fn is_clockwise_arc(&self) -> bool {
+        matches!(self, Curve2::ArcCw(_))
     }
 
     /// Start point.
@@ -185,7 +270,7 @@ impl Curve2 {
         match self {
             Curve2::Line(l) => l.start.distance(l.end),
             Curve2::Circle(c) => TAU * c.radius,
-            Curve2::Arc(a) => a.sweep() * a.radius,
+            Curve2::Arc(a) | Curve2::ArcCw(a) => a.sweep() * a.radius,
             Curve2::Polyline(p) => (0..p.segment_count()).map(|i| p.segment_length(i)).sum(),
             Curve2::Nurbs(_) => {
                 let pts = self.tessellate(1e-4);
@@ -206,13 +291,13 @@ impl Curve2 {
         };
         let sample = |n: usize| -> Vec<Point2> {
             (0..=n)
-                .map(|i| self.point_at(i as f64 / n as f64))
+                .map(|i| self.point_at_simple(i as f64 / n as f64))
                 .collect()
         };
         match self {
             Curve2::Line(l) => vec![l.start, l.end],
             Curve2::Circle(c) => sample(arc_steps(c.radius, TAU).max(3)),
-            Curve2::Arc(a) => sample(arc_steps(a.radius, a.sweep())),
+            Curve2::Arc(a) | Curve2::ArcCw(a) => sample(arc_steps(a.radius, a.sweep())),
             Curve2::Polyline(p) => {
                 let mut out: Vec<Point2> = p.vertices.first().copied().into_iter().collect();
                 for i in 0..p.segment_count() {
@@ -237,7 +322,7 @@ impl Curve2 {
                 c.center + Vec2::new(-c.radius, -c.radius),
                 c.center + Vec2::new(c.radius, c.radius),
             ]),
-            Curve2::Arc(a) => {
+            Curve2::Arc(a) | Curve2::ArcCw(a) => {
                 let mut b = BBox2::from_points([self.start(), self.end()]);
                 for k in 0..4 {
                     let ang = k as f64 * std::f64::consts::FRAC_PI_2;
@@ -274,11 +359,20 @@ impl Curve2 {
                 let t = ang / TAU;
                 (self.point_at(t), t)
             }
+            Curve2::ArcCw(a) => {
+                let (p, t) = Curve2::Arc(*a).closest_point(p);
+                (p, 1.0 - t)
+            }
             Curve2::Arc(a) => {
                 let ang = (p - a.center).angle();
                 if a.contains_angle(ang, 0.0) {
-                    let t = norm_angle(ang - a.start_angle) / a.sweep();
-                    (self.point_at(t), t.min(1.0))
+                    let sweep = a.sweep();
+                    let t = if sweep > 0.0 {
+                        (norm_angle(ang - a.start_angle) / sweep).min(1.0)
+                    } else {
+                        0.0
+                    };
+                    (self.point_at(t), t)
                 } else if p.distance(self.start()) <= p.distance(self.end()) {
                     (self.start(), 0.0)
                 } else {
@@ -288,7 +382,8 @@ impl Curve2 {
             Curve2::Polyline(_) | Curve2::Nurbs(_) => {
                 // Dense sampling then local refinement by golden-section search.
                 let n = 256;
-                let dist = |t: f64| self.point_at(t).distance(p);
+                let sampler = self.sampler();
+                let dist = |t: f64| sampler.point_at(t).distance(p);
                 let best = (0..=n)
                     .map(|i| i as f64 / n as f64)
                     .min_by(|a, b| dist(*a).total_cmp(&dist(*b)))
@@ -307,36 +402,48 @@ impl Curve2 {
                     }
                 }
                 let t = 0.5 * (lo + hi);
-                (self.point_at(t), t)
+                (sampler.point_at(t), t)
             }
         }
     }
 
-    /// Reversed curve (start ↔ end). Circles are returned unchanged.
+    /// Reversed curve: same geometry, opposite direction, so that
+    /// `reversed().point_at(t) == point_at(1 - t)`.
+    ///
+    /// Arcs become [`Curve2::ArcCw`] (and back: reversing twice gives the original curve
+    /// exactly). A circle becomes a clockwise full-circle arc starting at angle `0`.
     pub fn reversed(&self) -> Curve2 {
         match self {
             Curve2::Line(l) => Curve2::Line(Line2 {
                 start: l.end,
                 end: l.start,
             }),
-            Curve2::Circle(_) | Curve2::Arc(_) => self.clone(),
+            Curve2::Circle(c) => Curve2::ArcCw(Arc2::full_circle(c.center, c.radius, 0.0)),
+            Curve2::Arc(a) => Curve2::ArcCw(*a),
+            Curve2::ArcCw(a) => Curve2::Arc(*a),
             Curve2::Polyline(p) => {
-                let mut v = p.vertices.clone();
-                v.reverse();
-                let n = p.bulges.len();
-                let mut b: Vec<f64> = (0..n)
-                    .map(|i| {
-                        // Segment i of the reversed polyline is segment n-2-i of the original.
-                        let j = (n + n - 2 - i) % n;
-                        -p.bulges[j]
-                    })
-                    .collect();
-                if !p.closed && n > 0 {
-                    b[n - 1] = 0.0;
-                }
+                let n = p.vertices.len();
+                let bulge = |j: usize| p.bulges.get(j).copied().unwrap_or(0.0);
+                let (vertices, bulges) = if p.closed {
+                    // Keep the start vertex: v0, v(n-1), …, v1. Reversed segment i is the
+                    // original segment n-1-i.
+                    (
+                        (0..n).map(|i| p.vertices[(n - i) % n]).collect(),
+                        (0..n).map(|i| -bulge(n - 1 - i)).collect(),
+                    )
+                } else {
+                    // Reversed segment i is the original segment n-2-i; the last vertex
+                    // starts no segment.
+                    (
+                        p.vertices.iter().rev().copied().collect(),
+                        (0..n)
+                            .map(|i| if i + 1 < n { -bulge(n - 2 - i) } else { 0.0 })
+                            .collect(),
+                    )
+                };
                 Curve2::Polyline(Polyline2 {
-                    vertices: v,
-                    bulges: b,
+                    vertices,
+                    bulges,
                     closed: p.closed,
                 })
             }
@@ -398,8 +505,44 @@ impl Polyline2 {
         }
     }
 
+    /// Arc-length parameterization (cumulative segment lengths), built in `O(n)`; each
+    /// [`PolylineParam::point_at`] is then `O(log n)`.
+    pub fn param(&self) -> PolylineParam<'_> {
+        let n = self.segment_count();
+        let mut cumulative = Vec::with_capacity(n + 1);
+        cumulative.push(0.0);
+        let mut acc = 0.0;
+        for i in 0..n {
+            acc += self.segment_length(i);
+            cumulative.push(acc);
+        }
+        PolylineParam {
+            polyline: self,
+            cumulative,
+        }
+    }
+
+    /// The segments as lines and arcs **in traversal order**: arcs of negative bulge are
+    /// [`Curve2::ArcCw`]. Zero-length segments are skipped.
+    pub fn directed_segments(&self) -> Vec<Curve2> {
+        (0..self.segment_count())
+            .filter_map(|i| {
+                let (a, b, bulge) = self.segment(i);
+                if a.distance(b) < 1e-12 {
+                    return None;
+                }
+                Some(match bulge_to_arc(a, b, bulge) {
+                    Some(arc) if bulge > 0.0 => Curve2::Arc(arc),
+                    Some(arc) => Curve2::ArcCw(arc),
+                    None => Curve2::Line(Line2 { start: a, end: b }),
+                })
+            })
+            .collect()
+    }
+
     /// The segments as lines and arcs (arcs normalized counter-clockwise; use
-    /// [`Polyline2::segment_point`] for traversal order).
+    /// [`Polyline2::directed_segments`] or [`Polyline2::segment_point`] for traversal
+    /// order).
     pub fn segments(&self) -> Vec<Curve2> {
         let n = self.vertices.len();
         if n < 2 {
@@ -440,6 +583,76 @@ impl Polyline2 {
             }
         }
         0.5 * area
+    }
+}
+
+/// Arc-length parameterization of a [`Polyline2`]: cumulative segment lengths, so that
+/// locating a parameter is a binary search (`O(log n)`).
+#[derive(Debug, Clone)]
+pub struct PolylineParam<'a> {
+    polyline: &'a Polyline2,
+    /// `cumulative[i]` = length of the first `i` segments; `segment_count + 1` entries.
+    cumulative: Vec<f64>,
+}
+
+impl PolylineParam<'_> {
+    /// Total length of the polyline.
+    pub fn total_length(&self) -> f64 {
+        self.cumulative.last().copied().unwrap_or(0.0)
+    }
+
+    /// Cumulative lengths (`segment_count + 1` entries, starting at `0`).
+    pub fn cumulative_lengths(&self) -> &[f64] {
+        &self.cumulative
+    }
+
+    /// Segment index and local parameter `∈ [0, 1]` of the normalized parameter `t`, or
+    /// `None` for a polyline without segments.
+    pub fn locate(&self, t: f64) -> Option<(usize, f64)> {
+        let n = self.cumulative.len().checked_sub(1).filter(|n| *n > 0)?;
+        let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
+        let target = t * self.total_length();
+        // First segment whose end reaches the target.
+        let i = self.cumulative[1..]
+            .partition_point(|c| *c < target)
+            .min(n - 1);
+        let len = self.cumulative[i + 1] - self.cumulative[i];
+        let local = if len > 0.0 {
+            ((target - self.cumulative[i]) / len).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some((i, local))
+    }
+
+    /// Point at normalized (arc-length) parameter `t ∈ [0, 1]`.
+    pub fn point_at(&self, t: f64) -> Point2 {
+        match self.locate(t) {
+            Some((i, local)) => self.polyline.segment_point(i, local),
+            None => self
+                .polyline
+                .vertices
+                .first()
+                .copied()
+                .unwrap_or(Point2::ORIGIN),
+        }
+    }
+}
+
+/// Repeated point queries on a curve (see [`Curve2::sampler`]).
+#[derive(Debug, Clone)]
+pub struct CurveSampler<'a> {
+    curve: &'a Curve2,
+    polyline: Option<PolylineParam<'a>>,
+}
+
+impl CurveSampler<'_> {
+    /// Same as [`Curve2::point_at`], `O(log n)` for polylines.
+    pub fn point_at(&self, t: f64) -> Point2 {
+        match &self.polyline {
+            Some(p) => p.point_at(t),
+            None => self.curve.point_at_simple(t),
+        }
     }
 }
 

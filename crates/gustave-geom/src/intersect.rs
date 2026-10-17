@@ -74,6 +74,13 @@ fn circle_of(a: &Arc2) -> Circle2 {
 /// segment decomposition / tessellation at `1e-6`).
 pub fn intersect(a: &Curve2, b: &Curve2) -> Vec<Point2> {
     use Curve2::*;
+    // The direction of an arc does not change its geometry.
+    if let ArcCw(x) = a {
+        return intersect(&Arc(*x), b);
+    }
+    if let ArcCw(y) = b {
+        return intersect(a, &Arc(*y));
+    }
     let mut pts = match (a, b) {
         (Line(x), Line(y)) => intersect_lines(x, y).into_iter().collect(),
         (Line(l), Circle(c)) | (Circle(c), Line(l)) => intersect_line_circle(l, c),
@@ -90,6 +97,8 @@ pub fn intersect(a: &Curve2, b: &Curve2) -> Vec<Point2> {
             .into_iter()
             .filter(|p| on_arc(x, *p) && on_arc(y, *p))
             .collect(),
+        // Handled above.
+        (ArcCw(_), _) | (_, ArcCw(_)) => Vec::new(),
         (Polyline(p), other) | (other, Polyline(p)) => p
             .segments()
             .iter()

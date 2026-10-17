@@ -14,6 +14,7 @@ mod error;
 mod feature;
 mod object;
 mod recompute;
+mod schema;
 mod transaction;
 mod value;
 

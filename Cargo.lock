@@ -396,6 +396,7 @@ dependencies = [
  "indexmap 2.14.2",
  "proptest",
  "rayon",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror",
@@ -432,8 +433,10 @@ version = "0.1.0"
 dependencies = [
  "approx",
  "gustave-math",
+ "gustave-testkit",
  "proptest",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -473,12 +476,29 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "gustave-document",
+ "gustave-testkit",
  "gustave-units",
  "indexmap 2.14.2",
+ "proptest",
  "rusqlite",
  "serde_json",
  "tempfile",
  "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "gustave-testkit"
+version = "0.1.0"
+dependencies = [
+ "gustave-document",
+ "gustave-geom",
+ "gustave-math",
+ "gustave-units",
+ "proptest",
+ "regex-lite",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 
@@ -497,9 +517,11 @@ name = "gustave-vcs"
 version = "0.1.0"
 dependencies = [
  "gustave-document",
+ "gustave-testkit",
  "gustave-units",
  "indexmap 2.14.2",
  "proptest",
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",
@@ -784,6 +806,12 @@ dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
 ]
+
+[[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "regex-syntax"

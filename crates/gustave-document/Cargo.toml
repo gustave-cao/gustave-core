@@ -17,6 +17,7 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 indexmap = { workspace = true }
 rayon = "1"
+schemars = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -1,0 +1,74 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Gustave project file (schema version 1)",
+  "description": "`project.toml` of a `.gustaveproj/` folder: metadata and object order. Specification: gustave-spec/format/gustave-v1.md §1, §4.",
+  "type": "object",
+  "required": [
+    "document"
+  ],
+  "properties": {
+    "document": {
+      "description": "The document.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/ProjectDocument"
+        }
+      ]
+    }
+  },
+  "definitions": {
+    "ProjectDocument": {
+      "description": "`[document]` table of `project.toml`.",
+      "type": "object",
+      "required": [
+        "angle_unit",
+        "id",
+        "length_unit",
+        "order",
+        "schema_version",
+        "title"
+      ],
+      "properties": {
+        "id": {
+          "description": "Document identifier.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ObjectId"
+            }
+          ]
+        },
+        "title": {
+          "description": "Title.",
+          "type": "string"
+        },
+        "schema_version": {
+          "description": "Schema version (readers refuse newer versions and migrate older ones).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1.0
+        },
+        "length_unit": {
+          "description": "Display unit for lengths (`mm`, `in`…).",
+          "type": "string"
+        },
+        "angle_unit": {
+          "description": "Display unit for angles (`deg`, `rad`).",
+          "type": "string"
+        },
+        "order": {
+          "description": "Object order (ids of `objects/*.toml`; files missing from the list come last).",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ObjectId"
+          }
+        }
+      }
+    },
+    "ObjectId": {
+      "description": "Object identifier (UUID, version 7 for new objects).",
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    }
+  }
+}

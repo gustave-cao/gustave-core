@@ -1,0 +1,25 @@
+[package]
+name = "gustave-testkit"
+description = "Test helpers for the Gustave CAD suite: tolerant geometric comparisons, in-house snapshot testing, document builders."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+gustave-math = { workspace = true }
+gustave-geom = { workspace = true }
+gustave-units = { workspace = true }
+gustave-document = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+regex-lite = "0.1"
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

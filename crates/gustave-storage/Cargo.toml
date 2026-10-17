@@ -19,6 +19,8 @@ indexmap = { workspace = true }
 
 [dev-dependencies]
 gustave-units = { workspace = true }
+gustave-testkit = { workspace = true }
+proptest = { workspace = true }
 tempfile = "3"
 
 [lints]
