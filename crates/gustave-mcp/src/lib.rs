@@ -18,7 +18,9 @@ pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05
 /// Callback invoked after each successful write operation (e.g. to save the file).
 pub type PersistFn = Box<dyn FnMut(&Document) -> Result<(), String>>;
 
-/// An MCP server bound to one session (one document).
+/// An MCP server bound to one session (one document). When the session carries a
+/// [`gustave_api::ProjectScope`], every tool call is confined to that project by the
+/// registry (paths, object ids) and resources of other documents are refused (ADR-0016).
 pub struct McpServer {
     registry: Registry,
     session: Session,
@@ -102,12 +104,7 @@ impl McpServer {
             "ping" => Ok(json!({})),
             "tools/list" => Ok(self.tools_list()),
             "tools/call" => self.tools_call(&params),
-            "resources/list" => Ok(json!({"resources": [{
-                "uri": "gustave://document/summary",
-                "name": "Document summary",
-                "description": "Markdown overview of the open document",
-                "mimeType": "text/markdown"
-            }]})),
+            "resources/list" => Ok(self.resources_list()),
             "resources/read" => self.resources_read(&params),
             "prompts/list" => Ok(json!({"prompts": []})),
             _ => Err((-32601, format!("method not found: {method}"))),
@@ -237,12 +234,48 @@ impl McpServer {
         })
     }
 
+    /// Resources of the session's own project only (ADR-0016): `gustave://doc/{id}/summary`
+    /// and its alias `gustave://document/summary`.
+    fn resources_list(&self) -> Value {
+        json!({"resources": [{
+            "uri": format!("gustave://doc/{}/summary", self.session.doc.meta.id),
+            "name": "Document summary",
+            "description": "Markdown overview of the open document",
+            "mimeType": "text/markdown"
+        }, {
+            "uri": "gustave://document/summary",
+            "name": "Document summary (alias)",
+            "description": "Markdown overview of the open document",
+            "mimeType": "text/markdown"
+        }]})
+    }
+
     fn resources_read(&mut self, params: &Value) -> Result<Value, (i64, String)> {
         let uri = params
             .get("uri")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if uri != "gustave://document/summary" {
+        let own = format!("gustave://doc/{}/", self.session.doc.meta.id);
+        if let Some(rest) = uri.strip_prefix("gustave://doc/") {
+            if !uri.starts_with(&own) {
+                // Ressource d'un autre projet : refus typé, inscrit au journal d'audit.
+                let doc = rest.split('/').next().unwrap_or_default();
+                let refusal = gustave_api::ScopeError {
+                    violation: gustave_api::ScopeViolation::OtherDocument,
+                    detail: format!("`{doc}` is not the document of this session"),
+                };
+                let e = refusal.into_op_error("mcp.resources.read");
+                self.session.record_audit(gustave_api::AuditEntry::note(
+                    "mcp.resources.read",
+                    Risk::Read,
+                    &self.session.origin,
+                    json!({"uri": uri}),
+                    e.to_string(),
+                ));
+                return Err((-32002, e.to_string()));
+            }
+        }
+        if uri != "gustave://document/summary" && uri != format!("{own}summary") {
             return Err((-32002, format!("resource not found: {uri}")));
         }
         self.session.doc.recompute(&self.session.features);
@@ -552,6 +585,65 @@ mod tests {
         );
         handle.join().expect("thread").expect("served");
         assert_eq!(generate_token().len(), 32);
+    }
+
+    #[test]
+    fn calls_naming_another_project_are_refused_and_audited() {
+        use gustave_api::ProjectScope;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.gustaveproj");
+        let b = dir.path().join("b.gustaveproj");
+        std::fs::create_dir_all(&a).expect("mkdir");
+        std::fs::create_dir_all(&b).expect("mkdir");
+        // Deux projets ouverts dans le même processus : chaque serveur est lié au sien.
+        let mut other = Session::new(Document::new("b"), "mcp");
+        default_registry()
+            .execute(
+                &mut other,
+                "core.parameter.set",
+                json!({"name": "secret", "value": "1 mm"}),
+                ExecOptions::default(),
+            )
+            .expect("setup");
+        let foreign = other.doc.by_name("secret").expect("secret").id.to_string();
+        let mut session = Session::new(Document::new("a"), "mcp");
+        session.scope = Some(Arc::new(
+            ProjectScope::for_document(&a)
+                .expect("scope")
+                .with_other_project(&b),
+        ));
+        let mut s = McpServer::new(default_registry(), session, None);
+        let list = call(&mut s, 1, "resources/list", json!({}));
+        let own = format!("gustave://doc/{}/summary", s.session().doc.meta.id);
+        assert_eq!(list["result"]["resources"][0]["uri"], own.as_str());
+        let r = call(&mut s, 2, "resources/read", json!({"uri": own}));
+        assert!(r["result"]["contents"][0]["text"].is_string(), "{r}");
+        let r = call(
+            &mut s,
+            3,
+            "resources/read",
+            json!({"uri": format!("gustave://doc/{}/summary", other.doc.meta.id)}),
+        );
+        assert!(
+            r["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("other-document")),
+            "{r}"
+        );
+        let r = call(
+            &mut s,
+            4,
+            "tools/call",
+            json!({"name": "core_object_get", "arguments": {"object": foreign}}),
+        );
+        assert_eq!(r["result"]["isError"], true);
+        let text = r["result"]["content"][0]["text"].as_str().expect("text");
+        assert!(text.contains("foreign-object"), "{text}");
+        let audit = &s.session().audit;
+        assert_eq!(audit.len(), 2, "both refusals audited");
+        assert!(audit[0].outcome.contains("other-document"));
+        assert!(audit[1].op == "core.object.get" && audit[1].outcome.contains("foreign-object"));
     }
 
     #[test]

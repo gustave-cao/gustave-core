@@ -73,6 +73,17 @@ pub enum OpError {
         /// Risk level.
         risk: Risk,
     },
+    /// The call names a path or an object outside the session's project
+    /// ([`crate::ProjectScope`], ADR-0016).
+    #[error("operation `{op}` refused: out of the project scope ({violation}): {detail}")]
+    OutOfScope {
+        /// Operation id.
+        op: String,
+        /// Kind of violation.
+        violation: crate::ScopeViolation,
+        /// Offending value.
+        detail: String,
+    },
     /// The operation failed.
     #[error("{0}")]
     Failed(String),
@@ -292,7 +303,43 @@ impl Registry {
         if id == BATCH_OP {
             return crate::batch::run(self, session, params);
         }
-        self.op(id)?.run(session, params)
+        let op = self.op(id)?;
+        if session.doc.rollback().is_none()
+            || session.features.insert_hooks().is_empty()
+            || op.spec().risk == Risk::Read
+            || id.starts_with("core.history.")
+        {
+            return op.run(session, params);
+        }
+        // Barre de reprise remontée : les objets créés sont insérés au milieu de l'arbre ;
+        // les crochets d'insertion (raccorder une chaîne de fonctions…) s'appliquent dans
+        // le même pas d'annulation que l'opération.
+        let before: std::collections::HashSet<gustave_document::ObjectId> =
+            session.doc.objects().map(|o| o.id).collect();
+        let mark = session.doc.begin_group();
+        let outcome = op.run(session, params).and_then(|r| {
+            let created: Vec<gustave_document::ObjectId> = session
+                .doc
+                .objects()
+                .filter(|o| !before.contains(&o.id))
+                .map(|o| o.id)
+                .collect();
+            let origin = session.origin.clone();
+            session
+                .features
+                .run_insert_hooks(&mut session.doc, &created, &origin)?;
+            Ok(r)
+        });
+        match outcome {
+            Ok(r) => {
+                session.doc.commit_group_merged(mark)?;
+                Ok(r)
+            }
+            Err(e) => {
+                session.doc.abort_group(mark)?;
+                Err(e)
+            }
+        }
     }
 
     /// Executes an operation with permission checks, optional dry run, recompute and audit.
@@ -304,8 +351,14 @@ impl Registry {
         opts: ExecOptions,
     ) -> Result<ExecResult, OpError> {
         let declared = self.op(id)?.spec().risk;
-        let (risk, outcome) = match self.authorize(session, id, &params, opts.confirmed) {
-            Ok(risk) => (risk, self.run_inner(session, id, params.clone(), opts)),
+        // Portée du projet d'abord (chemins confinés, identifiants étrangers refusés), puis
+        // politique (ADR-0016).
+        let checked = crate::scope::confine_call(session, id, params.clone()).and_then(|p| {
+            self.authorize(session, id, &p, opts.confirmed)
+                .map(|risk| (risk, p))
+        });
+        let (risk, outcome) = match checked {
+            Ok((risk, p)) => (risk, self.run_inner(session, id, p, opts)),
             Err(e) => (declared, Err(e)),
         };
         session.record_audit(audit_entry(
@@ -376,8 +429,10 @@ impl Registry {
         interactive: bool,
     ) -> Result<(ExecResult, gustave_document::Document), OpError> {
         let declared = self.op(id)?.spec().risk;
-        let outcome = match self.authorize(session, id, &params, false) {
-            Ok(risk) => self.dry_run(session, id, params.clone()).map(|r| (risk, r)),
+        let checked = crate::scope::confine_call(session, id, params.clone())
+            .and_then(|p| self.authorize(session, id, &p, false).map(|risk| (risk, p)));
+        let outcome = match checked {
+            Ok((risk, p)) => self.dry_run(session, id, p).map(|r| (risk, r)),
             Err(e) => Err(e),
         };
         let risk = outcome.as_ref().map_or(declared, |(r, _)| *r);

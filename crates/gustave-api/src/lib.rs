@@ -15,6 +15,7 @@ mod batch;
 mod core_ops;
 mod created;
 mod registry;
+mod scope;
 mod session;
 mod summary;
 
@@ -23,6 +24,10 @@ pub use core_ops::register_core;
 pub use created::Created;
 pub use registry::{
     Example, ExecOptions, ExecResult, OpError, Operation, OperationSpec, Registry, Risk, TypedOp,
+};
+pub use scope::{
+    INTERNAL_DIR, ProjectScope, ScopeError, ScopeViolation, has_path_params, is_path_key,
+    looks_like_uuid,
 };
 pub use session::{AuditEntry, Policy, Session, origin_allows_coalescing};
 pub use summary::{document_summary, summary_markdown};

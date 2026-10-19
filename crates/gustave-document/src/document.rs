@@ -22,6 +22,11 @@ pub struct Metadata {
     pub length_unit: String,
     /// Preferred display unit for angles.
     pub angle_unit: String,
+    /// Rollback bar: the first object **below** the bar (rolled back), `None` when the bar
+    /// is at the end of the document. Change it through [`Transaction::set_rollback`] (one
+    /// undo step); see [`Document::rollback`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback: Option<ObjectId>,
 }
 
 impl Default for Metadata {
@@ -32,6 +37,7 @@ impl Default for Metadata {
             schema_version: SCHEMA_VERSION,
             length_unit: "mm".into(),
             angle_unit: "deg".into(),
+            rollback: None,
         }
     }
 }
@@ -79,8 +85,9 @@ impl Document {
         }
     }
 
-    /// Builds a document from metadata and objects (e.g. when loading a file).
-    pub fn from_parts(meta: Metadata, objects: Vec<Object>) -> Result<Self, DocError> {
+    /// Builds a document from metadata and objects (e.g. when loading a file). A rollback
+    /// bar naming an object that does not exist is dropped (bar at the end).
+    pub fn from_parts(mut meta: Metadata, objects: Vec<Object>) -> Result<Self, DocError> {
         if meta.schema_version > SCHEMA_VERSION {
             return Err(DocError::SchemaVersion {
                 found: meta.schema_version,
@@ -92,6 +99,12 @@ impl Document {
             if !names.insert(o.name.clone()) {
                 return Err(DocError::DuplicateName(o.name.clone()));
             }
+        }
+        if meta
+            .rollback
+            .is_some_and(|r| !objects.iter().any(|o| o.id == r))
+        {
+            meta.rollback = None;
         }
         Ok(Self {
             meta,
@@ -262,6 +275,17 @@ impl Document {
         Ok(n)
     }
 
+    /// Like [`Document::commit_group`], with the label and origin of the group's first
+    /// transaction (for wrappers that add follow-up changes to an operation's undo step).
+    pub fn commit_group_merged(&mut self, mark: GroupMark) -> Result<usize, DocError> {
+        let start = self.groups.get(mark.depth.wrapping_sub(1)).copied();
+        let (label, origin) = start
+            .and_then(|i| self.undo.get(i))
+            .map(|r| (r.label.clone(), r.origin.clone()))
+            .unwrap_or_default();
+        self.commit_group(mark, label, origin)
+    }
+
     /// Closes a group and rolls back every change made since [`Document::begin_group`].
     pub fn abort_group(&mut self, mark: GroupMark) -> Result<(), DocError> {
         let start = self.close_group(mark)?;
@@ -339,32 +363,30 @@ impl Document {
     /// Direct dependencies of every object: explicit inputs, `Ref` values and names
     /// referenced from expressions (`d1`, `Sketch1.width`).
     pub fn dependency_map(&self) -> IndexMap<ObjectId, Vec<ObjectId>> {
-        let by_name: HashMap<&str, ObjectId> = self
-            .objects
-            .values()
-            .map(|o| (o.name.as_str(), o.id))
-            .collect();
+        let by_name = self.names();
         self.objects
             .values()
-            .map(|o| {
-                let mut deps: Vec<ObjectId> = o.inputs.clone();
-                for v in o.props.values() {
-                    deps.extend(v.referenced_ids());
-                    if let Value::Expr(src) = v {
-                        for path in expr_references(src).iter() {
-                            let head = path.split('.').next().unwrap_or(path);
-                            if let Some(id) = by_name.get(head) {
-                                deps.push(*id);
-                            }
-                        }
+            .map(|o| (o.id, self.deps_of(o, &by_name)))
+            .collect()
+    }
+
+    pub(crate) fn deps_of(&self, o: &Object, by_name: &HashMap<&str, ObjectId>) -> Vec<ObjectId> {
+        let mut deps: Vec<ObjectId> = o.inputs.clone();
+        for v in o.props.values() {
+            deps.extend(v.referenced_ids());
+            if let Value::Expr(src) = v {
+                for path in expr_references(src).iter() {
+                    let head = path.split('.').next().unwrap_or(path);
+                    if let Some(id) = by_name.get(head) {
+                        deps.push(*id);
                     }
                 }
-                deps.retain(|d| *d != o.id && self.objects.contains_key(d));
-                deps.sort();
-                deps.dedup();
-                (o.id, deps)
-            })
-            .collect()
+            }
+        }
+        deps.retain(|d| *d != o.id && self.objects.contains_key(d));
+        deps.sort();
+        deps.dedup();
+        deps
     }
 
     /// Applies a raw change (no history). Used by transactions, undo/redo and merges.
@@ -410,18 +432,61 @@ impl Document {
                 let o = self.objects.get_mut(id).ok_or(DocError::NotFound(*id))?;
                 o.suppressed = *value;
             }
+            Change::SetRollback { old, new } => {
+                if let Some(id) = new {
+                    if !self.objects.contains_key(id) {
+                        return Err(DocError::NotFound(*id));
+                    }
+                }
+                // Les objets qui changent de côté de la barre (et leurs dépendants) sont à
+                // recalculer.
+                let a = self.bar_index(*old);
+                self.meta.rollback = *new;
+                let b = self.bar_index(*new);
+                let crossed: Vec<ObjectId> = self
+                    .objects
+                    .keys()
+                    .skip(a.min(b))
+                    .take(a.max(b) - a.min(b))
+                    .copied()
+                    .collect();
+                self.mark_dirty_many(crossed);
+                return Ok(());
+            }
+            Change::MoveObject { id, from, to } => {
+                let cur = self
+                    .objects
+                    .get_index_of(id)
+                    .ok_or(DocError::NotFound(*id))?;
+                let last = self.objects.len().saturating_sub(1);
+                if cur != *from || *to > last {
+                    return Err(DocError::Reorder(format!(
+                        "object {id} is not at position {from} or position {to} is out of range"
+                    )));
+                }
+                self.objects.move_index(*from, *to);
+            }
         }
-        self.mark_dirty(change.touched());
+        if let Some(id) = change.touched() {
+            self.mark_dirty(id);
+        }
         Ok(())
     }
 
     /// Marks an object and everything downstream as needing recompute.
     pub fn mark_dirty(&mut self, id: ObjectId) {
-        if !self.objects.contains_key(&id) {
-            return;
-        }
+        self.mark_dirty_many([id]);
+    }
+
+    /// Marks objects and everything downstream as needing recompute (one dependency
+    /// analysis for all of them).
+    pub fn mark_dirty_many(&mut self, ids: impl IntoIterator<Item = ObjectId>) {
+        let roots: HashSet<ObjectId> = ids
+            .into_iter()
+            .filter(|id| self.objects.contains_key(id))
+            .collect();
         // Fast path: nothing evaluated yet downstream (e.g. while building a document).
-        let mut stack = vec![id];
+        let mut stack: Vec<ObjectId> = roots.iter().copied().collect();
         let mut seen = HashSet::new();
         let mut deps: Option<IndexMap<ObjectId, Vec<ObjectId>>> = None;
         while let Some(cur) = stack.pop() {
@@ -433,7 +498,7 @@ impl Document {
                 Some(ObjectState::Ok | ObjectState::Error(_) | ObjectState::Blocked(_))
             );
             self.states.insert(cur, ObjectState::Dirty);
-            if cur != id && !was_clean {
+            if !roots.contains(&cur) && !was_clean {
                 // Already dirty: its dependants are dirty too.
                 continue;
             }
@@ -483,7 +548,7 @@ pub(crate) fn expr_references(src: &str) -> std::sync::Arc<Vec<String>> {
 }
 
 impl Transaction<'_> {
-    fn record(&mut self, c: Change) -> Result<(), DocError> {
+    pub(crate) fn record(&mut self, c: Change) -> Result<(), DocError> {
         self.doc.apply(&c)?;
         self.changes.push(c);
         Ok(())
@@ -494,14 +559,21 @@ impl Transaction<'_> {
         self.doc
     }
 
-    /// Adds an object at the end. Fails on invalid or duplicate names.
+    /// Adds an object at the insertion point: at the end, or right above the rollback bar
+    /// when the document is rolled back ([`Document::insertion_index`]). Fails on invalid
+    /// or duplicate names, and, above the bar, if the object references a rolled-back
+    /// object ([`DocError::Reorder`]).
     pub fn add(&mut self, object: Object) -> Result<ObjectId, DocError> {
         if !Object::is_valid_name(&object.name) {
             return Err(DocError::InvalidName(object.name));
         }
         let id = object.id;
-        let index = self.doc.objects.len();
+        let index = self.doc.insertion_index();
         self.record(Change::InsertObject { object, index })?;
+        if self.doc.meta.rollback.is_some() {
+            let deps = self.doc.object_dependencies(id);
+            self.check_uses(id, &deps)?;
+        }
         Ok(id)
     }
 
@@ -525,6 +597,11 @@ impl Transaction<'_> {
                 users,
             });
         }
+        if self.doc.meta.rollback == Some(id) {
+            // La barre reste à sa place : elle s'accroche à l'objet suivant.
+            let next = self.doc.objects.get_index(index + 1).map(|(k, _)| *k);
+            self.set_rollback(next)?;
+        }
         self.record(Change::RemoveObject {
             object: object.clone(),
             index,
@@ -544,12 +621,17 @@ impl Transaction<'_> {
         if old == value {
             return Ok(());
         }
+        let refs = match &value {
+            Some(v) if self.doc.meta.rollback.is_some() => self.doc.value_dependencies(v),
+            _ => Vec::new(),
+        };
         self.record(Change::SetProperty {
             id,
             key: key.to_string(),
             old,
             new: value,
-        })
+        })?;
+        self.check_uses(id, &refs)
     }
 
     /// Renames an object and rewrites expressions that reference the old name.
@@ -593,11 +675,17 @@ impl Transaction<'_> {
             .ok_or(DocError::NotFound(id))?
             .inputs
             .clone();
+        let added: Vec<ObjectId> = inputs
+            .iter()
+            .filter(|i| !old.contains(i))
+            .copied()
+            .collect();
         self.record(Change::SetInputs {
             id,
             old,
             new: inputs,
-        })
+        })?;
+        self.check_uses(id, &added)
     }
 
     /// Suppresses or unsuppresses an object.

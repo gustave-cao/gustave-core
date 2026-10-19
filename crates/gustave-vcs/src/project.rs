@@ -195,7 +195,8 @@ fn key_order<'a>(text: &str, keys: impl Iterator<Item = &'a String>) -> HashMap<
     order
 }
 
-/// Serializes metadata and object order to `project.toml`.
+/// Serializes metadata, the rollback bar (when not at the end) and the object order to
+/// `project.toml`.
 pub fn project_to_toml(doc: &Document) -> String {
     let m = &doc.meta;
     let mut s = String::from("# Gustave project — https://github.com/gustave-cad\n[document]\n");
@@ -210,6 +211,13 @@ pub fn project_to_toml(doc: &Document) -> String {
         "angle_unit = {}\n",
         toml_emit::string(&m.angle_unit)
     ));
+    if let Some(r) = doc.rollback() {
+        let name = doc.get(r).map(|o| o.name.as_str()).unwrap_or_default();
+        s.push_str(&format!(
+            "# Rollback bar: first object below the bar\nrollback = {} # {name}\n",
+            toml_emit::string(&r.to_string())
+        ));
+    }
     s.push_str("\n# Object order (one id per line)\norder = [\n");
     for o in doc.objects() {
         s.push_str(&format!(
@@ -251,6 +259,14 @@ pub fn project_from_toml(text: &str) -> Result<(Metadata, Vec<ObjectId>), Projec
             .ok_or_else(|| perr("missing `schema_version`".into()))?,
         length_unit: s("length_unit")?,
         angle_unit: s("angle_unit")?,
+        rollback: match d.get("rollback") {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| perr("invalid `rollback` id".into()))?,
+            ),
+        },
     };
     let order = d
         .get("order")
@@ -451,6 +467,39 @@ mod tests {
             std::fs::read_dir(p.join("objects")).expect("dir").count(),
             1
         );
+        assert_eq!(read_project(&p).expect("read"), doc);
+    }
+
+    #[test]
+    fn rollback_bar_and_order_roundtrip_in_the_folder() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let p = dir.path().join("tree.gustaveproj");
+        let mut doc = sample();
+        let (w, b) = (
+            doc.by_name("width").expect("w").id,
+            doc.by_name("Box1").expect("b").id,
+        );
+        doc.transact("bar", "test", |tx| {
+            tx.move_after(w, b)?;
+            tx.set_rollback(Some(b))
+        })
+        .expect("bar");
+        write_project(&doc, &p).expect("write");
+        let text = std::fs::read_to_string(p.join("project.toml")).expect("read");
+        assert!(
+            text.contains(&format!("rollback = \"{b}\" # Box1\n")),
+            "{text}"
+        );
+        let back = read_project(&p).expect("read");
+        assert_eq!(back, doc);
+        assert_eq!(back.rollback(), Some(b));
+        assert_eq!(back.objects().next().map(|o| o.id), Some(b));
+        // Bar at the end: the line disappears.
+        doc.transact("end", "test", |tx| tx.set_rollback(None))
+            .expect("end");
+        write_project(&doc, &p).expect("write");
+        let text = std::fs::read_to_string(p.join("project.toml")).expect("read");
+        assert!(!text.contains("rollback"), "{text}");
         assert_eq!(read_project(&p).expect("read"), doc);
     }
 }

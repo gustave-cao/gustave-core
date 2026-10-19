@@ -64,7 +64,17 @@ pub enum DiffEntry {
         /// New flag.
         value: bool,
     },
-    /// Metadata changed.
+    /// Object moved in the document order (construction tree). Only the objects whose
+    /// relative order changed are listed (the fewest: complement of the longest common
+    /// order).
+    Moved {
+        /// Object id.
+        id: ObjectId,
+        /// Object name (in the new document).
+        object: String,
+    },
+    /// Metadata changed (`rollback`: name of the first object below the rollback bar, or
+    /// `end`).
     Metadata {
         /// Field.
         field: String,
@@ -101,6 +111,7 @@ impl fmt::Display for DiffEntry {
                     if *value { "suppressed" } else { "unsuppressed" }
                 )
             }
+            DiffEntry::Moved { object, .. } => write!(f, "~ {object} moved"),
             DiffEntry::Metadata { field, old, new } => {
                 write!(f, "~ document.{field}: {old} → {new}")
             }
@@ -125,6 +136,27 @@ pub fn diff(a: &Document, b: &Document) -> Vec<DiffEntry> {
                 field: field.into(),
                 old: old.clone(),
                 new: new.clone(),
+            });
+        }
+    }
+    let bar = |d: &Document| {
+        d.rollback()
+            .and_then(|r| d.get(r))
+            .map_or_else(|| "end".to_string(), |o| o.name.clone())
+    };
+    let (bar_a, bar_b) = (bar(a), bar(b));
+    if a.rollback() != b.rollback() {
+        out.push(DiffEntry::Metadata {
+            field: "rollback".into(),
+            old: bar_a,
+            new: bar_b,
+        });
+    }
+    for id in moved(a, b) {
+        if let Some(o) = b.get(id) {
+            out.push(DiffEntry::Moved {
+                id,
+                object: o.name.clone(),
             });
         }
     }
@@ -193,6 +225,44 @@ pub fn diff(a: &Document, b: &Document) -> Vec<DiffEntry> {
     out
 }
 
+/// Objects present in both documents whose relative order changed: those outside a
+/// longest common subsequence of the two orders (O(n log n)).
+fn moved(a: &Document, b: &Document) -> Vec<ObjectId> {
+    // Positions in `b` of the common objects, in the order of `a`.
+    let seq: Vec<(ObjectId, usize)> = a
+        .objects()
+        .filter_map(|o| b.position(o.id).map(|p| (o.id, p)))
+        .collect();
+    if seq.windows(2).all(|w| w[0].1 < w[1].1) {
+        return Vec::new();
+    }
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; seq.len()];
+    for (i, (_, p)) in seq.iter().enumerate() {
+        let k = tails.partition_point(|&t| seq[t].1 < *p);
+        prev[i] = k.checked_sub(1).map(|k| tails[k]);
+        if k == tails.len() {
+            tails.push(i);
+        } else {
+            tails[k] = i;
+        }
+    }
+    let mut keep = vec![false; seq.len()];
+    let mut cur = tails.last().copied();
+    while let Some(i) = cur {
+        keep[i] = true;
+        cur = prev[i];
+    }
+    let mut out: Vec<(usize, ObjectId)> = seq
+        .iter()
+        .zip(keep)
+        .filter(|(_, k)| !k)
+        .map(|((id, p), _)| (*p, *id))
+        .collect();
+    out.sort();
+    out.into_iter().map(|(_, id)| id).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +307,30 @@ mod tests {
         assert!(text.contains(&"+ r (core.parameter) added".to_string()));
         assert!(text.contains(&"~ length suppressed".to_string()));
         assert!(diff(&a, &a).is_empty());
+    }
+
+    #[test]
+    fn reports_moves_and_rollback_bar() {
+        let mut a = Document::new("doc");
+        let ids = a
+            .transact("init", "t", |tx| {
+                ["s", "e", "f", "c"]
+                    .iter()
+                    .map(|n| tx.add(Object::new("design.thing", *n)))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .expect("init");
+        let mut b = a.clone();
+        b.transact("edit", "t", |tx| {
+            tx.move_before(ids[3], ids[2])?;
+            tx.set_rollback(Some(ids[2]))
+        })
+        .expect("edit");
+        let text: Vec<String> = diff(&a, &b).iter().map(ToString::to_string).collect();
+        assert_eq!(
+            text,
+            vec!["~ document.rollback: end → f", "~ f moved"],
+            "the fewest moves are reported"
+        );
     }
 }

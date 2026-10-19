@@ -61,6 +61,10 @@ struct ProjectDocument {
     length_unit: String,
     /// Display unit for angles (`deg`, `rad`).
     angle_unit: String,
+    /// Rollback bar: id of the first object below the bar (omitted when the bar is at the
+    /// end; an unknown id puts the bar at the end).
+    #[serde(default)]
+    rollback: Option<ObjectId>,
     /// Object order (ids of `objects/*.toml`; files missing from the list come last).
     order: Vec<ObjectId>,
 }

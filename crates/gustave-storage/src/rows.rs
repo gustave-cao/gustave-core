@@ -57,14 +57,20 @@ fn row_digest(kind: &str, name: &str, suppressed: i64, inputs: &str, props: &str
     *h.finalize().as_bytes()
 }
 
-fn meta_rows(meta: &Metadata) -> [(&'static str, String); 5] {
-    [
+/// Metadata rows; `rollback` (first object below the rollback bar) only when the bar is
+/// not at the end.
+fn meta_rows(meta: &Metadata) -> Vec<(&'static str, String)> {
+    let mut rows = vec![
         ("id", meta.id.to_string()),
         ("title", meta.title.clone()),
         ("schema_version", meta.schema_version.to_string()),
         ("length_unit", meta.length_unit.clone()),
         ("angle_unit", meta.angle_unit.clone()),
-    ]
+    ];
+    if let Some(r) = meta.rollback {
+        rows.push(("rollback", r.to_string()));
+    }
+    rows
 }
 
 fn meta_digest<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str)>) -> Digest {
@@ -349,6 +355,13 @@ pub(crate) fn read_document(
         schema_version: get("schema_version")?.parse().map_err(corrupt)?,
         length_unit: get("length_unit")?,
         angle_unit: get("angle_unit")?,
+        rollback: conn
+            .query_row("SELECT value FROM meta WHERE key = 'rollback'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .map(|v| v.parse::<ObjectId>().map_err(corrupt))
+            .transpose()?,
     };
     let mut stmt =
         conn.prepare("SELECT id, kind, name, suppressed, inputs, props FROM objects ORDER BY seq")?;

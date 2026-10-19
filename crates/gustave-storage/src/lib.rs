@@ -438,6 +438,53 @@ mod tests {
     }
 
     #[test]
+    fn rollback_bar_insertions_and_moves_roundtrip_with_few_rows() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("tree.gustave");
+        let mut b = DocBuilder::new("Tree");
+        for i in 0..20 {
+            b = b.param(&format!("p{i}"), &format!("{i} mm"));
+        }
+        let mut doc = b.build();
+        save_incremental(&doc, &path).expect("save");
+        let (p5, p10) = (
+            doc.by_name("p5").expect("p5").id,
+            doc.by_name("p10").expect("p10").id,
+        );
+        doc.transact("bar", "test", |tx| tx.set_rollback(Some(p10)))
+            .expect("bar");
+        doc.transact("insert", "test", |tx| {
+            tx.add(Object::new("core.parameter", "inserted").with("value", Value::Int(1)))
+        })
+        .expect("insert");
+        let r = save_incremental(&doc, &path).expect("save insert");
+        assert!(r.meta_written, "the bar is a metadata row");
+        assert_eq!(r.objects_inserted, 1);
+        assert_eq!(r.objects_reordered, 0, "the new object goes in a `seq` gap");
+        let back = load(&path).expect("load");
+        assert_eq!(back, doc);
+        assert_eq!(back.rollback(), Some(p10));
+        assert_eq!(
+            back.position(back.by_name("inserted").expect("i").id),
+            Some(10)
+        );
+
+        doc.transact("move", "test", |tx| tx.move_after(p5, p10))
+            .expect("move");
+        let r = save_incremental(&doc, &path).expect("save move");
+        assert_eq!((r.objects_reordered, r.objects_written()), (1, 0));
+        assert_eq!(r.rows_changed, 1, "only the moved row gets a new `seq`");
+        assert_eq!(load(&path).expect("load"), doc);
+
+        doc.transact("end", "test", |tx| tx.set_rollback(None))
+            .expect("end");
+        save(&doc, &path).expect("atomic save");
+        let back = load(&path).expect("load");
+        assert_eq!(back.rollback(), None);
+        assert_eq!(back, doc);
+    }
+
+    #[test]
     fn renames_that_swap_names_are_saved() {
         let dir = tempfile::tempdir().expect("tmp");
         let path = dir.path().join("swap.gustave");

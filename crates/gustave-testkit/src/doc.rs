@@ -65,6 +65,7 @@ impl DocBuilder {
                 schema_version: SCHEMA_VERSION,
                 length_unit: "mm".into(),
                 angle_unit: "deg".into(),
+                rollback: None,
             },
             objects: Vec::new(),
             ids,

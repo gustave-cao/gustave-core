@@ -1,4 +1,4 @@
-use crate::{Document, Object, ObjectId, Value};
+use crate::{DocError, Document, Object, ObjectId, Value};
 use gustave_units::Quantity;
 use indexmap::IndexMap;
 use std::collections::HashMap;
@@ -146,7 +146,14 @@ impl Feature for ParameterFeature {
 pub struct FeatureRegistry {
     features: HashMap<&'static str, Arc<dyn Feature>>,
     pub(crate) delete_hooks: Vec<(&'static str, Arc<crate::DeleteHook>)>,
+    pub(crate) insert_hooks: Vec<(&'static str, Arc<InsertHook>)>,
 }
+
+/// Signature of an insertion hook ([`FeatureRegistry::add_insert_hook`]): given the
+/// document and an object just created above the rollback bar, returns property edits
+/// `(object, key, value)` to apply in the same undo step (`None` removes the property).
+pub type InsertHook =
+    dyn Fn(&Document, &Object) -> Vec<(ObjectId, String, Option<Value>)> + Send + Sync;
 
 impl Default for FeatureRegistry {
     /// Registry with the core features (`core.parameter`).
@@ -154,6 +161,7 @@ impl Default for FeatureRegistry {
         let mut r = Self {
             features: HashMap::new(),
             delete_hooks: Vec::new(),
+            insert_hooks: Vec::new(),
         };
         r.register(ParameterFeature);
         r
@@ -169,6 +177,67 @@ impl FeatureRegistry {
     /// Feature for a kind, if registered.
     pub fn get(&self, kind: &str) -> Option<&Arc<dyn Feature>> {
         self.features.get(kind)
+    }
+
+    /// Registers an insertion hook, called for every object created while the document is
+    /// rolled back (inserted in the middle of the tree), e.g. to splice a new feature into
+    /// a chain of features whose later members must now build on it. `name` identifies the
+    /// hook (replacing one of the same name). Run by the operation registry after each
+    /// operation ([`FeatureRegistry::run_insert_hooks`]).
+    pub fn add_insert_hook(
+        &mut self,
+        name: &'static str,
+        hook: impl Fn(&Document, &Object) -> Vec<(ObjectId, String, Option<Value>)>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.insert_hooks.retain(|(n, _)| *n != name);
+        self.insert_hooks.push((name, Arc::new(hook)));
+    }
+
+    /// Names of the registered insertion hooks.
+    pub fn insert_hooks(&self) -> Vec<&'static str> {
+        self.insert_hooks.iter().map(|(n, _)| *n).collect()
+    }
+
+    /// Runs the insertion hooks on objects just created (`created`, in creation order) and
+    /// applies their edits in one transaction. Objects that are not followed by older
+    /// objects (appended at the end) are skipped. Returns the number of edits.
+    pub fn run_insert_hooks(
+        &self,
+        doc: &mut Document,
+        created: &[ObjectId],
+        origin: &str,
+    ) -> Result<usize, DocError> {
+        if self.insert_hooks.is_empty() || created.is_empty() {
+            return Ok(0);
+        }
+        let mut edits = Vec::new();
+        for id in created {
+            let Some(o) = doc.get(*id) else { continue };
+            let pos = doc.position(*id).unwrap_or(usize::MAX);
+            let mid_tree = doc
+                .objects()
+                .skip(pos.saturating_add(1))
+                .any(|later| !created.contains(&later.id));
+            if !mid_tree {
+                continue;
+            }
+            for (_, hook) in &self.insert_hooks {
+                edits.extend(hook(doc, o));
+            }
+        }
+        let n = edits.len();
+        if n > 0 {
+            doc.transact("Insert in the tree", origin, |t| {
+                for (id, key, value) in edits {
+                    t.set(id, &key, value)?;
+                }
+                Ok::<_, DocError>(())
+            })?;
+        }
+        Ok(n)
     }
 
     /// Registered kinds, sorted.

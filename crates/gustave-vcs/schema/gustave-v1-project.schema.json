@@ -55,6 +55,18 @@
           "description": "Display unit for angles (`deg`, `rad`).",
           "type": "string"
         },
+        "rollback": {
+          "description": "Rollback bar: id of the first object below the bar (omitted when the bar is at the end; an unknown id puts the bar at the end).",
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ObjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "order": {
           "description": "Object order (ids of `objects/*.toml`; files missing from the list come last).",
           "type": "array",

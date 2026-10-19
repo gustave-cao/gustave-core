@@ -129,6 +129,68 @@ struct SuppressParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct RollbackSetParams {
+    /// Put the bar right above this object (name or id): it and every later object are
+    /// rolled back. `"end"` puts the bar at the end (everything evaluated). Give
+    /// `position` or `after`.
+    #[serde(default)]
+    position: Option<String>,
+    /// Put the bar right below this object (name or id): every later object is rolled
+    /// back (the bar goes to the end after the last object).
+    #[serde(default)]
+    after: Option<String>,
+}
+
+/// State of the rollback bar.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct RollbackResult {
+    /// `"end"`, or the name of the first object below the bar.
+    pub position: String,
+    /// Number of objects above the bar (= where new objects are inserted).
+    pub index: usize,
+    /// Names of the rolled-back objects (below the bar, not evaluated; parameters are
+    /// never rolled back), in tree order.
+    pub rolled_back: Vec<String>,
+}
+
+pub(crate) fn rollback_state(doc: &gustave_document::Document) -> RollbackResult {
+    RollbackResult {
+        position: doc
+            .rollback()
+            .and_then(|r| doc.get(r))
+            .map_or_else(|| "end".to_string(), |o| o.name.clone()),
+        index: doc.rollback_index(),
+        rolled_back: doc
+            .rolled_back()
+            .into_iter()
+            .filter_map(|id| doc.get(id).map(|o| o.name.clone()))
+            .collect(),
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct MoveParams {
+    /// Object to move (name or id).
+    object: String,
+    /// Move it right before this object. Give `before` or `after`.
+    #[serde(default)]
+    before: Option<String>,
+    /// Move it right after this object.
+    #[serde(default)]
+    after: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct MoveResult {
+    /// Name of the moved object.
+    object: String,
+    /// Its new position in the tree (0-based, parameters included).
+    index: usize,
+    /// `true` if it is now below the rollback bar (not evaluated).
+    rolled_back: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct ParamSetParams {
     /// Parameter name.
     name: String,
@@ -147,6 +209,8 @@ struct ObjectDetails {
     state: String,
     message: Option<String>,
     suppressed: bool,
+    /// Below the rollback bar (not evaluated).
+    rolled_back: bool,
     props: BTreeMap<String, String>,
     outputs: BTreeMap<String, String>,
     used_by: Vec<String>,
@@ -164,6 +228,9 @@ struct ListEntry {
     name: String,
     kind: String,
     id: String,
+    /// Below the rollback bar (omitted when false).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    rolled_back: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -250,7 +317,8 @@ pub fn register_core(r: &mut Registry) {
     r.register(TypedOp::new(
         "core.object.create",
         "Create an object",
-        "Creates an object of the given kind with properties. Property conventions: strings \
+        "Creates an object of the given kind with properties (inserted right above the \
+         rollback bar when the tree is rolled back). Property conventions: strings \
          starting with `=` are expressions (`\"= width / 2\"`), strings with a unit are \
          quantities (`\"12 mm\"`), `{\"ref\": \"Name\"}` references another object.",
         Risk::Write,
@@ -337,7 +405,9 @@ pub fn register_core(r: &mut Registry) {
             s.doc.recompute(&s.features);
             let id = find(s, &p.object)?;
             let o = s.doc.get(id).ok_or(DocError::NotFound(id))?;
+            let rolled_back = s.doc.is_rolled_back(id);
             let (state, message) = match s.doc.state(id) {
+                _ if rolled_back => ("rolled_back", None),
                 ObjectState::Ok => ("ok", None),
                 ObjectState::Dirty => ("dirty", None),
                 ObjectState::Error(m) => ("error", Some(m)),
@@ -350,6 +420,7 @@ pub fn register_core(r: &mut Registry) {
                 state: state.into(),
                 message,
                 suppressed: o.suppressed,
+                rolled_back,
                 props: o
                     .props
                     .iter()
@@ -377,7 +448,8 @@ pub fn register_core(r: &mut Registry) {
     r.register(TypedOp::new(
         "core.object.list",
         "List objects",
-        "Lists objects in document order, optionally filtered by kind.",
+        "Lists objects in document order (the construction tree), optionally filtered by \
+         kind. Objects below the rollback bar are flagged `rolled_back`.",
         Risk::Read,
         vec![("All parameters", json!({"kind": "core.parameter"}))],
         |s, p: ListParams| {
@@ -388,6 +460,7 @@ pub fn register_core(r: &mut Registry) {
                     name: o.name.clone(),
                     kind: o.kind.clone(),
                     id: o.id.to_string(),
+                    rolled_back: s.doc.is_rolled_back(o.id),
                 })
                 .collect::<Vec<_>>())
         },
@@ -435,6 +508,120 @@ pub fn register_core(r: &mut Registry) {
             let id = find(s, &p.object)?;
             tx(s, format!("Suppress {}", p.object), |t| {
                 t.set_suppressed(id, p.suppressed)
+            })
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.rollback.set",
+        "Move the rollback bar",
+        "Moves the rollback bar of the construction tree (the document order). Objects \
+         below the bar are rolled back: kept, not recomputed, without outputs (parameters \
+         are global and never rolled back). While the bar is up, every object created (by \
+         any operation, batches included) is INSERTED right above the bar, and may only \
+         use objects above it. `{\"position\": \"end\"}` rolls forward: later objects are \
+         recomputed in order on top of the inserted ones. One undo step; saved with the \
+         document.",
+        Risk::Write,
+        vec![
+            (
+                "Roll back before the fillet (to insert a feature there)",
+                json!({"position": "Fillet1"}),
+            ),
+            (
+                "Roll back to just after Extrude1",
+                json!({"after": "Extrude1"}),
+            ),
+            ("Roll forward to the end", json!({"position": "end"})),
+        ],
+        |s, p: RollbackSetParams| {
+            let target = match (p.position.as_deref(), p.after.as_deref()) {
+                (Some(_), Some(_)) | (None, None) => {
+                    return Err(OpError::InvalidParams {
+                        op: "core.rollback.set".into(),
+                        message: "give exactly one of `position` and `after`".into(),
+                    });
+                }
+                (Some("end"), None) if s.doc.by_name("end").is_none() => None,
+                (Some(name), None) => Some(find(s, name)?),
+                (None, Some(name)) => {
+                    let id = find(s, name)?;
+                    let i = s.doc.position(id).unwrap_or(0);
+                    s.doc.objects().nth(i + 1).map(|o| o.id)
+                }
+            };
+            let label = match target.and_then(|t| s.doc.get(t)) {
+                Some(o) => format!("Roll back before {}", o.name),
+                None => "Roll forward to the end".to_string(),
+            };
+            tx(s, label, |t| t.set_rollback(target))?;
+            Ok(rollback_state(&s.doc))
+        },
+    ));
+
+    r.register(TypedOp::new(
+        "core.rollback.get",
+        "Where is the rollback bar",
+        "Returns the rollback bar: `position` (`end` or the first object below the bar), \
+         `index` (objects above it: where new objects are inserted) and the rolled-back \
+         objects.",
+        Risk::Read,
+        vec![("Bar state", json!({}))],
+        |s, _: Empty| Ok(rollback_state(&s.doc)),
+    ));
+
+    r.register(TypedOp::new(
+        "core.object.move",
+        "Reorder an object in the tree",
+        "Moves an object right `before` or `after` another one in the construction tree \
+         (document order). Refused, with an error naming the dependency, if the object \
+         would come before something it uses or after something that uses it (parameters \
+         are global and exempt). The rollback bar keeps its place: moving an object right \
+         before the first rolled-back object puts it above the bar. One undo step.",
+        Risk::Write,
+        vec![
+            (
+                "Move the hole before the fillet",
+                json!({"object": "Hole1", "before": "Fillet1"}),
+            ),
+            (
+                "Move a sketch right after the base extrusion",
+                json!({"object": "Sketch3", "after": "Extrude1"}),
+            ),
+        ],
+        |s, p: MoveParams| {
+            let id = find(s, &p.object)?;
+            let (other, before) = match (p.before.as_deref(), p.after.as_deref()) {
+                (Some(b), None) => (find(s, b)?, true),
+                (None, Some(a)) => (find(s, a)?, false),
+                _ => {
+                    return Err(OpError::InvalidParams {
+                        op: "core.object.move".into(),
+                        message: "give exactly one of `before` and `after`".into(),
+                    });
+                }
+            };
+            let label = format!(
+                "Move {} {} {}",
+                p.object,
+                if before { "before" } else { "after" },
+                p.before
+                    .as_deref()
+                    .or(p.after.as_deref())
+                    .unwrap_or_default()
+            );
+            tx(s, label, |t| {
+                if before {
+                    t.move_before(id, other)
+                } else {
+                    t.move_after(id, other)
+                }
+            })?;
+            let o = s.doc.get(id).ok_or(DocError::NotFound(id))?;
+            Ok(MoveResult {
+                object: o.name.clone(),
+                index: s.doc.position(id).unwrap_or(0),
+                rolled_back: s.doc.is_rolled_back(id),
             })
         },
     ));

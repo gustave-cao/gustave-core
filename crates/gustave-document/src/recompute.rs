@@ -20,17 +20,28 @@ pub struct RecomputeReport {
 
 impl Document {
     /// Recomputes every dirty object in dependency order. Independent objects of the same
-    /// dependency level are evaluated in parallel.
+    /// dependency level are evaluated in parallel. Objects below the rollback bar
+    /// ([`Document::is_rolled_back`]) are not evaluated: their outputs are dropped and
+    /// their state stays `Dirty`; an evaluated object using one is `Blocked`.
     ///
     /// Objects caught in a dependency cycle are put in error with the cycle described;
     /// objects whose inputs failed are `Blocked`. Errors never abort the whole pass.
     pub fn recompute(&mut self, registry: &FeatureRegistry) -> RecomputeReport {
         let start = Instant::now();
         let deps = self.dependency_map();
+        // Objets sous la barre de reprise : ni évalués ni affichés, à recalculer quand la
+        // barre redescendra.
+        let rolled: HashSet<ObjectId> = self.rolled_back().into_iter().collect();
+        for id in &rolled {
+            self.states.insert(*id, ObjectState::Dirty);
+            self.outputs.remove(id);
+        }
         let dirty: HashSet<ObjectId> = self
             .objects
             .keys()
-            .filter(|id| !matches!(self.states.get(id), Some(ObjectState::Ok)))
+            .filter(|id| {
+                !rolled.contains(id) && !matches!(self.states.get(id), Some(ObjectState::Ok))
+            })
             .copied()
             .collect();
 
@@ -107,8 +118,19 @@ impl Document {
                         }
                         _ => None,
                     });
+                    let rolled_input = deps[id]
+                        .iter()
+                        .find(|d| rolled.contains(d))
+                        .and_then(|d| doc.get(*d).map(|o| o.name.clone()));
                     let (state, out) = if obj.suppressed {
                         (ObjectState::Ok, None)
+                    } else if let Some(name) = rolled_input {
+                        (
+                            ObjectState::Blocked(format!(
+                                "input `{name}` is below the rollback bar"
+                            )),
+                            None,
+                        )
                     } else if let Some(name) = failed_input {
                         (
                             ObjectState::Blocked(format!("input `{name}` is in error")),

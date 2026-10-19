@@ -102,6 +102,10 @@ pub struct Session {
     /// `true` while an operation runs as a dry run (preview): operations with side effects
     /// outside the document (writing files, network) must not perform them.
     pub dry_run: bool,
+    /// Project the session is confined to (paths, object ids), checked by the registry
+    /// before every call; `None`: unconfined (the user's own CLI or GUI). See
+    /// [`crate::ProjectScope`] (ADR-0016).
+    pub scope: Option<std::sync::Arc<crate::ProjectScope>>,
 }
 
 impl Session {
@@ -114,6 +118,7 @@ impl Session {
             origin: origin.into(),
             audit: Vec::new(),
             dry_run: false,
+            scope: None,
         }
     }
 
@@ -127,6 +132,7 @@ impl Session {
             origin: self.origin.clone(),
             audit: Vec::new(),
             dry_run: true,
+            scope: self.scope.clone(),
         }
     }
 

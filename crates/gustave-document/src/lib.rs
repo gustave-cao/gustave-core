@@ -7,6 +7,12 @@
 //! ([`Document::group`]). Deletions can be vetoed or extended by features and application
 //! hooks ([`DeletePlan`]). [`Document::recompute`] evaluates dirty objects in
 //! dependency order using the [`FeatureRegistry`].
+//!
+//! The object order is the construction tree. A persisted rollback bar
+//! ([`Document::rollback`], [`Transaction::set_rollback`]) sets aside the objects below it
+//! (not evaluated, [`Document::is_rolled_back`]); new objects are inserted right above the
+//! bar ([`Document::insertion_index`]) and objects can be reordered when their
+//! dependencies allow it ([`Transaction::move_before`], [`Transaction::move_after`]).
 
 mod deletion;
 mod document;
@@ -14,6 +20,7 @@ mod error;
 mod feature;
 mod object;
 mod recompute;
+mod rollback;
 mod schema;
 mod transaction;
 mod value;
@@ -21,8 +28,9 @@ mod value;
 pub use deletion::{DeleteHook, DeletePlan};
 pub use document::{Document, GroupMark, Metadata, SCHEMA_VERSION};
 pub use error::DocError;
-pub use feature::{EvalContext, Feature, FeatureRegistry, Outputs, ParameterFeature};
+pub use feature::{EvalContext, Feature, FeatureRegistry, InsertHook, Outputs, ParameterFeature};
 pub use object::{Object, ObjectId, ObjectState};
 pub use recompute::RecomputeReport;
+pub use rollback::{GLOBAL_KINDS, is_global_kind};
 pub use transaction::{Change, Transaction, TransactionRecord};
 pub use value::{Value, json_is_native};

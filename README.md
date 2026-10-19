@@ -7,7 +7,8 @@ CLI et serveur MCP.
 - Licence : Apache-2.0
 - Spécification : `docs/01-ARCHITECTURE.md`, `docs/02-DEPOTS-ET-STRUCTURE.md §2`,
   ADR-0007 (format compatible Git), ADR-0009 (registre d'opérations), ADR-0012 (opérations
-  composées, aperçus, gardes de suppression, objets créés)
+  composées, aperçus, gardes de suppression, objets créés), ADR-0015 (barre de reprise,
+  insertion au milieu de l'arbre, réordonnancement)
 - Statut : en cours (cœur paramétrique, esquisses et registre utilisés par Monge, Poncelet,
   Foucault et `gustave-ui`)
 
@@ -20,13 +21,13 @@ CLI et serveur MCP.
 | `gustave-expr` | Langage d'expressions paramétriques avec unités |
 | `gustave-geom` | Courbes 2D (lignes, arcs dans les deux sens, cercles, polylignes à renflement, NURBS) |
 | `gustave-sketch` | Entités d'esquisse et solveur de contraintes |
-| `gustave-document` | Graphe d'objets, propriétés typées, transactions (et **transactions groupées** : un pas d'annulation pour plusieurs transactions), annuler/rétablir, recalcul incrémental, **gardes de suppression** (`Feature::before_delete`, crochets d'application) |
+| `gustave-document` | Graphe d'objets, propriétés typées, transactions (et **transactions groupées** : un pas d'annulation pour plusieurs transactions), annuler/rétablir, recalcul incrémental, **gardes de suppression** (`Feature::before_delete`, crochets d'application), **barre de reprise** persistante, insertion à la barre et réordonnancement vérifié (crochets d'insertion) |
 | `gustave-storage` | Conteneur SQLite des fichiers `.gustave` : sauvegarde atomique ou incrémentale mesurée, migrations de schéma, chargement robuste (fuzzing) |
 | `gustave-vcs` | Dossier `.gustaveproj` lisible, diff sémantique, fusion à trois voies, JSON Schema des fichiers texte |
-| `gustave-api` | Registre d'opérations : schémas, risques, politique, aperçu à blanc, audit, `core.*` dont **`core.batch`**, liste uniforme des objets créés |
+| `gustave-api` | Registre d'opérations : schémas, risques, politique, aperçu à blanc, audit, `core.*` dont **`core.batch`**, liste uniforme des objets créés, **portée du projet** (`ProjectScope` : chemins et identifiants confinés au projet de la session, refus typés audités, ADR-0016) |
 | `gustave-features` | Fonctions intégrées (esquisses) et leurs opérations, dont `sketch.draw` / `sketch.drag_point` (outils à la souris) |
 | `gustave-cli` | Binaire `gustave` (et base des CLI d'applications) |
-| `gustave-mcp` | Serveur MCP généré depuis le registre |
+| `gustave-mcp` | Serveur MCP généré depuis le registre, confiné au projet servi (ressources `gustave://doc/{id}/…` du seul document de la session) |
 | `gustave-testkit` | Outils de test : comparaison géométrique tolérante (points, courbes, polylignes, maillages), snapshots textuels maison, constructeurs de documents déterministes |
 
 ## Registre d'opérations : points clés
@@ -55,6 +56,34 @@ CLI et serveur MCP.
   (`FeatureRegistry::plan_delete`) : les fonctions et les applications peuvent refuser
   (toutes les raisons sont listées) ou étendre la suppression, sans surcharger
   l'opération ; le résultat liste les objets supprimés.
+
+## Arbre de construction : barre de reprise, insertion, réordonnancement
+
+L'ordre des objets est l'arbre de construction (ADR-0015, spec §1).
+
+- **Barre de reprise** — `core.rollback.set {"position": "Fillet1"}` (ou `{"after":
+  "Extrude1"}`, ou `{"position": "end"}`) : les objets à partir de `Fillet1` sont mis de
+  côté (non recalculés, sans sorties, état `rolled_back` dans le résumé, `core.object.get`
+  et `core.object.list`) ; les paramètres (`core.parameter`) restent toujours évalués. La
+  barre est enregistrée avec le document (`.gustave` et `.gustaveproj`), un pas
+  d'annulation par déplacement, `core.rollback.get` pour la lire,
+  `core.document.summary` l'expose (`rollback {position, index, rolled_back}`).
+- **Insertion** — barre remontée, **toute** création (`core.object.create`,
+  `core.parameter.set`, `core.batch`, `sketch.*`, opérations d'application) est insérée
+  juste au-dessus de la barre, et ne peut utiliser que des objets évalués (erreur
+  `DependencyOrder` sinon). Redescendre la barre recalcule les objets suivants sur les
+  objets insérés. Les applications peuvent raccorder leurs chaînes avec un crochet
+  d'insertion (`FeatureRegistry::add_insert_hook`), appliqué dans le même pas
+  d'annulation.
+- **Réordonnancement** — `core.object.move {"object": "Hole1", "before": "Fillet1"}`
+  (ou `"after"`) : refusé avec une erreur qui nomme la dépendance violée
+  (`` `Fillet1` depends on `Hole1` ``).
+
+```sh
+gustave run core.rollback.set -d piece.gustave -p '{"position": "Fillet1"}'
+gustave run core.object.create -d piece.gustave -p '{"kind": "core.parameter", "name": "d", "props": {"value": "= 5 mm"}}'
+gustave run core.rollback.set -d piece.gustave -p '{"position": "end"}'
+```
 
 ## Géométrie 2D : conventions
 
@@ -140,6 +169,9 @@ identique dans tous les workspaces Rust (vérifié en CI).
 - Le dossier `.gustaveproj/` n'a pas encore de cadre de migration propre (seul le
   conteneur SQLite en a un) ; aucune version 2 n'existe à ce jour.
 
+- Barre de reprise : une par document (pas encore par corps) ; la fusion à trois voies
+  garde notre ordre des objets (un réordonnancement de l'autre branche est perdu) ; les
+  crochets d'insertion ne s'exécutent que pour les opérations du registre.
 - Une étape de `core.batch` qui écrit hors du document (export) n'est pas annulée si une
   étape suivante échoue : réserver les exports à des appels séparés, ou prévisualiser.
 - Les opérations d'esquisse recalculent encore elles-mêmes (de façon incrémentale) avant

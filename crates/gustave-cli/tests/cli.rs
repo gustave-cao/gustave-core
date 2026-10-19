@@ -486,3 +486,58 @@ fn batch_from_the_command_line() {
         serde_json::json!(["P"])
     );
 }
+
+#[test]
+fn rollback_bar_insertion_and_move_on_both_formats() {
+    let dir = tempfile::tempdir().expect("tmp");
+    for name in ["tree.gustave", "tree.gustaveproj"] {
+        let doc = dir.path().join(name);
+        let run = |op: &str, params: &str| ok(&["--json", "run", op, "-d", p(&doc), "-p", params]);
+        ok(&["new", p(&doc)]);
+        run("core.parameter.set", r#"{"name":"width","value":"10 mm"}"#);
+        for (n, e) in [
+            ("Base", "= width"),
+            ("Round", "= Base.w + 1 mm"),
+            ("Last", "= Round.w + 1 mm"),
+        ] {
+            run(
+                "core.object.create",
+                &format!(r#"{{"kind":"test.thing","name":"{n}","props":{{"w":"{e}"}}}}"#),
+            );
+        }
+        run("core.rollback.set", r#"{"position":"Round"}"#);
+        // The bar is saved: a new process inserts above it.
+        run(
+            "core.object.create",
+            r#"{"kind":"test.thing","name":"Hole","props":{"w":"= Base.w * 2"}}"#,
+        );
+        let list: serde_json::Value =
+            serde_json::from_str(&run("core.object.list", "{}")).expect("json");
+        let order: Vec<&str> = list["result"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|o| o["name"].as_str())
+            .collect();
+        assert_eq!(order, ["width", "Base", "Hole", "Round", "Last"], "{name}");
+        let md = ok(&["summary", "-d", p(&doc), "--markdown"]);
+        assert!(md.contains("Rollback bar before **Round**"), "{md}");
+        assert!(md.contains("Last (test.thing) — rolled_back"), "{md}");
+        // Reorder, with a typed refusal when a dependency would break.
+        run("core.object.move", r#"{"object":"Hole","after":"Last"}"#);
+        let out = gustave(&[
+            "run",
+            "core.object.move",
+            "-d",
+            p(&doc),
+            "-p",
+            r#"{"object":"Last","before":"Round"}"#,
+        ]);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("`Last` depends on `Round`"), "{err}");
+        run("core.rollback.set", r#"{"position":"end"}"#);
+        assert_eq!(ok(&["eval", "Hole.w", "-d", p(&doc)]).trim(), "20 mm");
+        assert_eq!(ok(&["eval", "Last.w", "-d", p(&doc)]).trim(), "12 mm");
+    }
+}

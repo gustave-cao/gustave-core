@@ -229,6 +229,20 @@ pub fn merge3(base: &Document, ours: &Document, theirs: &Document) -> MergeOutco
         }
     }
 
+    // Barre de reprise : fusion à trois voies comme une métadonnée (en cas de conflit, la
+    // nôtre ; une barre accrochée à un objet supprimé revient en fin de document).
+    meta.rollback = pick(
+        &base.meta.rollback,
+        &ours.meta.rollback,
+        &theirs.meta.rollback,
+    )
+    .unwrap_or_else(|()| {
+        conflicts.push(Conflict::Metadata {
+            field: "rollback".into(),
+        });
+        ours.meta.rollback
+    });
+
     // Order: ours, then objects only present in theirs (in their order).
     let mut order: Vec<ObjectId> = ours.objects().map(|o| o.id).collect();
     order.extend(
@@ -356,6 +370,12 @@ pub fn merge_project_toml(
             _ => meta.angle_unit = v,
         }
     }
+    meta.rollback = pick(&bm.rollback, &om.rollback, &tm.rollback).unwrap_or_else(|()| {
+        conflicts.push(Conflict::Metadata {
+            field: "rollback".into(),
+        });
+        om.rollback
+    });
     let removed_by_them: HashSet<_> = bo.iter().filter(|id| !to.contains(id)).collect();
     let mut order: Vec<ObjectId> = oo
         .iter()
@@ -381,6 +401,9 @@ pub fn merge_project_toml(
         .lines()
         .map(|l| match l.split_once(", #") {
             Some((head, _)) if l.trim_start().starts_with('"') => format!("{head},"),
+            _ if l.starts_with("rollback = ") => {
+                l.split_once(" #").map_or(l, |(head, _)| head).to_string()
+            }
             _ => l.to_string(),
         })
         .collect::<Vec<_>>()
@@ -422,6 +445,44 @@ mod tests {
         assert!(c.is_empty());
         let (_, order) = crate::project::project_from_toml(&text).expect("parse");
         assert_eq!(order.len(), 3);
+    }
+
+    #[test]
+    fn rollback_bar_merges_three_way() {
+        let (base, a, b) = base();
+        let mut ours = base.clone();
+        ours.transact("bar", "t", |tx| tx.set_rollback(Some(b)))
+            .expect("bar");
+        let mut theirs = base.clone();
+        theirs
+            .transact("t", "t", |tx| {
+                tx.set(a, "note", Some(Value::Text("y".into())))
+            })
+            .expect("theirs");
+        let m = merge3(&base, &ours, &theirs);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(m.document.rollback(), Some(b));
+        let m = merge3(&base, &theirs, &ours);
+        assert_eq!(m.document.rollback(), Some(b), "taken from their side");
+
+        let mut theirs2 = base.clone();
+        theirs2
+            .transact("bar", "t", |tx| tx.set_rollback(Some(a)))
+            .expect("bar");
+        let m = merge3(&base, &ours, &theirs2);
+        assert_eq!(m.document.rollback(), Some(b), "ours wins a conflict");
+        assert!(
+            m.conflicts
+                .iter()
+                .any(|c| c.to_string().contains("rollback"))
+        );
+
+        let p = crate::project::project_to_toml;
+        let (text, c) = merge_project_toml(&p(&base), &p(&theirs), &p(&ours)).expect("merge");
+        assert!(c.is_empty(), "{c:?}");
+        assert!(text.contains(&format!("rollback = \"{b}\"\n")), "{text}");
+        let (meta, _) = crate::project::project_from_toml(&text).expect("parse");
+        assert_eq!(meta.rollback, Some(b));
     }
 
     fn base() -> (Document, ObjectId, ObjectId) {

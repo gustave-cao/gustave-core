@@ -19,6 +19,19 @@ pub struct DocumentSummary {
     pub objects: Vec<ObjectSummary>,
     /// Objects in error: `(name, message)`.
     pub errors: Vec<(String, String)>,
+    /// Rollback bar of the construction tree.
+    pub rollback: RollbackSummary,
+}
+
+/// The rollback bar in the summary.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct RollbackSummary {
+    /// `"end"`, or the name of the first object below the bar.
+    pub position: String,
+    /// Number of objects above the bar: new objects are inserted there.
+    pub index: usize,
+    /// Rolled-back objects (below the bar, not evaluated), in tree order.
+    pub rolled_back: Vec<String>,
 }
 
 /// A parameter in the summary.
@@ -39,13 +52,17 @@ pub struct ObjectSummary {
     pub name: String,
     /// Kind.
     pub kind: String,
-    /// `ok`, `dirty`, `error`, `blocked` or `suppressed`.
+    /// `ok`, `dirty`, `error`, `blocked`, `suppressed` or `rolled_back` (below the
+    /// rollback bar).
     pub state: String,
 }
 
 fn state_label(doc: &Document, o: &gustave_document::Object) -> String {
     if o.suppressed {
         return "suppressed".into();
+    }
+    if doc.is_rolled_back(o.id) {
+        return "rolled_back".into();
     }
     match doc.state(o.id) {
         ObjectState::Ok => "ok",
@@ -95,6 +112,14 @@ pub fn document_summary(doc: &Document) -> DocumentSummary {
         parameters,
         objects,
         errors,
+        rollback: {
+            let r = crate::core_ops::rollback_state(doc);
+            RollbackSummary {
+                position: r.position,
+                index: r.index,
+                rolled_back: r.rolled_back,
+            }
+        },
     }
 }
 
@@ -115,6 +140,13 @@ pub fn summary_markdown(doc: &Document) -> String {
                 p.value.as_deref().unwrap_or("—")
             ));
         }
+    }
+    if !s.rollback.rolled_back.is_empty() || s.rollback.position != "end" {
+        md.push_str(&format!(
+            "\nRollback bar before **{}**: {} object(s) rolled back.\n",
+            s.rollback.position,
+            s.rollback.rolled_back.len()
+        ));
     }
     md.push_str("\n## Objects\n\n");
     for o in &s.objects {

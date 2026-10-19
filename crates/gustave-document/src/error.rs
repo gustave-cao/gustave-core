@@ -41,6 +41,21 @@ pub enum DocError {
         /// Why (one entry per veto).
         reasons: Vec<String>,
     },
+    /// An object would come before an object it depends on: refused when inserting above
+    /// the rollback bar, moving an object, or referencing a rolled-back object.
+    #[error(
+        "`{dependant}` depends on `{dependency}`, which would come after it: an object may \
+         only use objects above it in the tree (and above the rollback bar)"
+    )]
+    DependencyOrder {
+        /// Object that uses the other one.
+        dependant: String,
+        /// Object it uses.
+        dependency: String,
+    },
+    /// Invalid position for the rollback bar or a move.
+    #[error("invalid position: {0}")]
+    Reorder(String),
     /// Unsupported schema version.
     #[error("unsupported document schema version {found} (this build supports up to {supported})")]
     SchemaVersion {

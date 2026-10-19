@@ -55,6 +55,23 @@ pub enum Change {
         /// New flag.
         value: bool,
     },
+    /// The rollback bar moved (`None` = end of the document).
+    SetRollback {
+        /// First rolled-back object before the change.
+        old: Option<ObjectId>,
+        /// First rolled-back object after the change.
+        new: Option<ObjectId>,
+    },
+    /// An object moved in the object order (positions before and after the move, as in
+    /// `IndexMap::move_index`).
+    MoveObject {
+        /// The object.
+        id: ObjectId,
+        /// Position before the move.
+        from: usize,
+        /// Position after the move.
+        to: usize,
+    },
 }
 
 impl Change {
@@ -80,17 +97,28 @@ impl Change {
                 new: old,
             },
             Change::SetSuppressed { id, value } => Change::SetSuppressed { id, value: !value },
+            Change::SetRollback { old, new } => Change::SetRollback { old: new, new: old },
+            Change::MoveObject { id, from, to } => Change::MoveObject {
+                id,
+                from: to,
+                to: from,
+            },
         }
     }
 
-    /// Object touched by this change.
-    pub fn touched(&self) -> ObjectId {
+    /// Object touched by this change (`None` for a move of the rollback bar, which
+    /// concerns every object it crosses).
+    pub fn touched(&self) -> Option<ObjectId> {
         match self {
-            Change::InsertObject { object, .. } | Change::RemoveObject { object, .. } => object.id,
+            Change::InsertObject { object, .. } | Change::RemoveObject { object, .. } => {
+                Some(object.id)
+            }
             Change::SetProperty { id, .. }
             | Change::Rename { id, .. }
             | Change::SetInputs { id, .. }
-            | Change::SetSuppressed { id, .. } => *id,
+            | Change::SetSuppressed { id, .. }
+            | Change::MoveObject { id, .. } => Some(*id),
+            Change::SetRollback { .. } => None,
         }
     }
 }

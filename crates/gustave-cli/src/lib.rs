@@ -513,7 +513,12 @@ fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
             } else {
                 Document::new("untitled")
             };
-            let session = tk.session(d, "mcp").with_policy(profile.policy());
+            let mut session = tk.session(d, "mcp").with_policy(profile.policy());
+            // L'agent externe est confiné au projet servi (ADR-0016).
+            session.scope = Some(std::sync::Arc::new(
+                gustave_api::ProjectScope::for_document(&doc)
+                    .with_context(|| format!("project folder of {}", doc.display()))?,
+            ));
             let path = doc.clone();
             let persist: gustave_mcp::PersistFn =
                 Box::new(move |d: &Document| save_document(d, &path).map_err(|e| e.to_string()));

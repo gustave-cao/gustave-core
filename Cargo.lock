@@ -367,6 +367,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 
@@ -456,6 +457,7 @@ dependencies = [
  "gustave-api",
  "gustave-document",
  "serde_json",
+ "tempfile",
  "tiny_http",
 ]
 
