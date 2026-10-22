@@ -85,6 +85,17 @@ gustave run core.object.create -d piece.gustave -p '{"kind": "core.parameter", "
 gustave run core.rollback.set -d piece.gustave -p '{"position": "end"}'
 ```
 
+## Performances du recalcul (ADR-0017)
+
+- Document copie-sur-écriture (`Arc` par objet et par sortie) : cloner un document est
+  quasi gratuit (instantanés, aperçus).
+- Index des noms et des références inverses tenu à jour par `Document::apply` ; carte des
+  dépendances en cache ; expressions analysées une seule fois (cache global).
+- Changements d'une opération déduits du journal des `Change` (`gustave_vcs::diff_journal`,
+  identique à `diff`) au lieu d'un clone et d'un diff complets.
+- Recalcul annulable entre deux objets (`CancelToken`, `recompute_cancellable`).
+- Bancs : `cargo bench -p gustave-features --bench recompute` (divan).
+
 ## Géométrie 2D : conventions
 
 - Un `Arc2` décrit toujours sa géométrie dans le sens trigonométrique (`start_angle →

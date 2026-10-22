@@ -371,3 +371,45 @@ fn failed_and_successful_previews_are_not_mixed() {
     .expect_err("value must be a string");
     assert_eq!(s.audit.len(), 3);
 }
+
+#[test]
+fn cancelled_previews_apply_nothing_and_are_not_audited_for_the_gui() {
+    let r = default_registry();
+    for origin in ["gui", "ai:test"] {
+        let mut s = session(origin);
+        run(
+            &r,
+            &mut s,
+            "core.parameter.set",
+            json!({"name": "a", "value": "1 mm"}),
+        );
+        let audit = s.audit.len();
+        let cancel = gustave_api::CancelToken::new();
+        cancel.cancel();
+        let out = r.preview_cancellable(
+            &mut s,
+            "core.parameter.set",
+            json!({"name": "b", "value": "2 mm"}),
+            true,
+            &cancel,
+        );
+        assert!(matches!(out, Err(OpError::Cancelled(_))), "{out:?}");
+        assert!(s.doc.by_name("b").is_none());
+        // Human interface: dropped silently; any other origin keeps its audit entry.
+        let expected = if origin == "gui" { audit } else { audit + 1 };
+        assert_eq!(s.audit.len(), expected, "{origin}");
+        // Not cancelled: same result as a plain interactive preview.
+        let (res, doc) = r
+            .preview_cancellable(
+                &mut s,
+                "core.parameter.set",
+                json!({"name": "b", "value": "2 mm"}),
+                true,
+                &gustave_api::CancelToken::new(),
+            )
+            .expect("preview");
+        assert!(res.dry_run && doc.by_name("b").is_some());
+        assert_eq!(res.changes, ["+ b (core.parameter) added"]);
+        assert_eq!(res.created.len(), 1);
+    }
+}

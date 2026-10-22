@@ -10,7 +10,7 @@ pub type Outputs = IndexMap<String, Value>;
 /// Read-only view given to features during evaluation.
 pub struct EvalContext<'a> {
     pub(crate) doc: &'a Document,
-    pub(crate) outputs: &'a HashMap<ObjectId, Outputs>,
+    pub(crate) outputs: &'a HashMap<ObjectId, Arc<Outputs>>,
 }
 
 impl EvalContext<'_> {
@@ -48,9 +48,11 @@ impl<'a> EvalContext<'a> {
             .or_else(|| obj.props.get(key).and_then(Value::as_quantity))
     }
 
-    /// Evaluates expression source text against the document.
+    /// Evaluates expression source text against the document (the parsed expression is
+    /// memoized: sources are parsed once per process).
     pub fn eval_expr(&self, src: &str) -> Result<Quantity, String> {
-        let expr = gustave_expr::parse(src).map_err(|e| e.to_string())?;
+        let parsed = crate::index::parsed_expr(src);
+        let expr = parsed.expr.as_ref().map_err(Clone::clone)?;
         let resolver = CtxResolver(self);
         expr.evaluate(&resolver).map_err(|e| e.to_string())
     }

@@ -32,6 +32,18 @@ pub use scope::{
 pub use session::{AuditEntry, Policy, Session, origin_allows_coalescing};
 pub use summary::{document_summary, summary_markdown};
 
+pub use gustave_document::CancelToken;
+
+// Le modèle d'exécution de l'interface (ADR-0017) déplace la session et le registre sur un
+// thread de calcul : on le vérifie à la compilation.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send::<Session>();
+    assert_send_sync::<Registry>();
+    assert_send_sync::<gustave_document::Document>();
+};
+
 /// Registry with all core operations registered.
 pub fn default_registry() -> Registry {
     let mut r = Registry::new();

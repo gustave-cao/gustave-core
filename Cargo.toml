@@ -43,3 +43,13 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 unwrap_used = "warn"
+
+# Profil de publication (binaires et bancs d'essai `cargo bench`, qui en héritent) :
+# LTO complète et une seule unité de génération de code, pour un code plus rapide au prix
+# d'une compilation plus longue. `panic = "unwind"` est voulu : rayon (recalcul parallèle)
+# propage les panics des tâches au lieu d'interrompre le processus, et le worker de calcul
+# de l'interface les rattrape (règle « ne jamais paniquer », voir ADR-0017).
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

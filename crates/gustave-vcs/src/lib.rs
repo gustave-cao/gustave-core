@@ -12,7 +12,7 @@ pub mod project;
 pub mod schema;
 mod toml_emit;
 
-pub use diff::{DiffEntry, diff};
+pub use diff::{DiffEntry, diff, diff_journal};
 pub use merge::{
     Conflict, MergeOutcome, merge_object, merge_object_toml, merge_project_toml, merge3,
 };

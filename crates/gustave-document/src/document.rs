@@ -1,10 +1,47 @@
+use crate::index::{DocIndex, path_head};
 use crate::transaction::Transaction;
 use crate::{Change, DocError, Object, ObjectId, ObjectState, TransactionRecord, Value};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
+
+/// Direct dependencies of every object, in document order ([`Document::dependency_map`]).
+pub(crate) type DepMap = IndexMap<ObjectId, Vec<ObjectId>>;
+
+/// Journal of the changes applied to a document while at least one reader is interested
+/// ([`Document::begin_journal`]). Not copied with the document: a copy starts with none.
+#[derive(Debug, Default)]
+pub(crate) struct Journal {
+    depth: usize,
+    entries: Vec<JournalEntry>,
+}
+
+/// One change recorded by a journal ([`Document::begin_journal`]), with the state of the
+/// object it touches just before it was applied.
+#[derive(Debug, Clone)]
+pub struct JournalEntry {
+    /// The change, as applied.
+    pub change: Change,
+    /// The touched object before the change (`None`: it did not exist, or the change
+    /// touches no object). Shared with the document: recording it copies nothing.
+    pub before: Option<Arc<Object>>,
+}
+
+impl Clone for Journal {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// Position in the change journal returned by [`Document::begin_journal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a journal must be closed with Document::end_journal"]
+pub struct JournalMark {
+    depth: usize,
+    start: usize,
+}
 
 /// Current document schema version (see `gustave-spec`).
 pub const SCHEMA_VERSION: u32 = 1;
@@ -50,11 +87,16 @@ pub struct GroupMark {
 }
 
 /// A Gustave document: metadata + ordered object graph + history + evaluation results.
+///
+/// Cloning is cheap: objects, outputs, history and indexes are shared (`Arc`) and copied
+/// on write, so previews and interface snapshots do not deep-copy the model.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
     /// Metadata.
     pub meta: Metadata,
-    pub(crate) objects: IndexMap<ObjectId, Object>,
+    // Objets partagés entre copies (aperçus, instantanés de l'interface), copiés à
+    // l'écriture (`Arc::make_mut`).
+    pub(crate) objects: IndexMap<ObjectId, Arc<Object>>,
     // Les enregistrements sont partagés (`Arc`) : cloner un document pour un aperçu ne
     // recopie pas tout l'historique.
     pub(crate) undo: Vec<Arc<TransactionRecord>>,
@@ -62,7 +104,12 @@ pub struct Document {
     /// Open grouped transactions: length of the undo stack when each group was opened.
     pub(crate) groups: Vec<usize>,
     pub(crate) states: HashMap<ObjectId, ObjectState>,
-    pub(crate) outputs: HashMap<ObjectId, crate::Outputs>,
+    pub(crate) outputs: HashMap<ObjectId, Arc<crate::Outputs>>,
+    /// Names and reverse references, maintained by [`Document::apply`].
+    pub(crate) index: Arc<DocIndex>,
+    /// Cached dependency map, dropped by every change that can alter it.
+    pub(crate) deps: OnceLock<Arc<DepMap>>,
+    pub(crate) journal: Journal,
 }
 
 impl PartialEq for Document {
@@ -108,14 +155,15 @@ impl Document {
         }
         Ok(Self {
             meta,
-            objects: objects.into_iter().map(|o| (o.id, o)).collect(),
+            index: Arc::new(DocIndex::build(&objects)),
+            objects: objects.into_iter().map(|o| (o.id, Arc::new(o))).collect(),
             ..Self::default()
         })
     }
 
     /// Objects in document order.
     pub fn objects(&self) -> impl Iterator<Item = &Object> {
-        self.objects.values()
+        self.objects.values().map(|o| &**o)
     }
 
     /// Number of objects.
@@ -130,12 +178,12 @@ impl Document {
 
     /// Object by id.
     pub fn get(&self, id: ObjectId) -> Option<&Object> {
-        self.objects.get(&id)
+        self.objects.get(&id).map(|o| &**o)
     }
 
-    /// Object by name.
+    /// Object by name (constant time: names are indexed).
     pub fn by_name(&self, name: &str) -> Option<&Object> {
-        self.objects.values().find(|o| o.name == name)
+        self.index.names.get(name).and_then(|id| self.get(*id))
     }
 
     /// Resolves an object reference given either a name or an id string.
@@ -165,7 +213,7 @@ impl Document {
 
     /// Evaluated outputs of an object (after recompute).
     pub fn outputs(&self, id: ObjectId) -> Option<&crate::Outputs> {
-        self.outputs.get(&id)
+        self.outputs.get(&id).map(|o| &**o)
     }
 
     /// Labels of the undo stack (oldest first).
@@ -351,63 +399,143 @@ impl Document {
         Ok(label)
     }
 
-    /// Ids of objects whose evaluation depends directly on `id`.
+    /// Ids of objects whose evaluation depends directly on `id`, in document order.
     pub fn dependants(&self, id: ObjectId) -> Vec<ObjectId> {
-        let deps = self.dependency_map();
-        deps.iter()
-            .filter(|(_, ins)| ins.contains(&id))
-            .map(|(o, _)| *o)
+        let mut users = self.users_of(id);
+        users.sort_by_key(|u| self.objects.get_index_of(u).unwrap_or(usize::MAX));
+        users
+    }
+
+    /// Objects depending directly on `id` (reverse index; no particular order).
+    pub(crate) fn users_of(&self, id: ObjectId) -> Vec<ObjectId> {
+        let Some(o) = self.objects.get(&id) else {
+            return Vec::new();
+        };
+        self.index
+            .users(id, &o.name)
+            .filter(|u| *u != id && self.objects.contains_key(u))
             .collect()
     }
 
     /// Direct dependencies of every object: explicit inputs, `Ref` values and names
     /// referenced from expressions (`d1`, `Sketch1.width`).
     pub fn dependency_map(&self) -> IndexMap<ObjectId, Vec<ObjectId>> {
-        let by_name = self.names();
-        self.objects
-            .values()
-            .map(|o| (o.id, self.deps_of(o, &by_name)))
-            .collect()
+        (*self.dep_map()).clone()
     }
 
-    pub(crate) fn deps_of(&self, o: &Object, by_name: &HashMap<&str, ObjectId>) -> Vec<ObjectId> {
-        let mut deps: Vec<ObjectId> = o.inputs.clone();
-        for v in o.props.values() {
-            deps.extend(v.referenced_ids());
-            if let Value::Expr(src) = v {
-                for path in expr_references(src).iter() {
-                    let head = path.split('.').next().unwrap_or(path);
-                    if let Some(id) = by_name.get(head) {
-                        deps.push(*id);
-                    }
-                }
+    /// Cached dependency map (rebuilt after a change that can alter it).
+    pub(crate) fn dep_map(&self) -> Arc<DepMap> {
+        self.deps
+            .get_or_init(|| {
+                Arc::new(
+                    self.objects
+                        .values()
+                        .map(|o| (o.id, self.deps_of(o)))
+                        .collect(),
+                )
+            })
+            .clone()
+    }
+
+    pub(crate) fn deps_of(&self, o: &Object) -> Vec<ObjectId> {
+        let fresh;
+        let refs = match self.index.refs(o.id) {
+            Some(r) => r,
+            None => {
+                fresh = crate::index::ObjRefs::of(o);
+                &fresh
             }
-        }
-        deps.retain(|d| *d != o.id && self.objects.contains_key(d));
+        };
+        let names = &self.index.names;
+        let mut deps: Vec<ObjectId> = refs
+            .ids
+            .iter()
+            .copied()
+            .chain(refs.names.iter().filter_map(|n| names.get(n).copied()))
+            .filter(|d| *d != o.id && self.objects.contains_key(d))
+            .collect();
         deps.sort();
         deps.dedup();
         deps
     }
 
+    /// Starts recording every change applied to the document (transactions, undo, redo,
+    /// rollbacks of failed transactions…) until [`Document::end_journal`]. Journals nest.
+    /// Used by the operation registry to report what an operation changed without copying
+    /// the document.
+    pub fn begin_journal(&mut self) -> JournalMark {
+        self.journal.depth += 1;
+        JournalMark {
+            depth: self.journal.depth,
+            start: self.journal.entries.len(),
+        }
+    }
+
+    /// Stops a journal and returns the changes applied since [`Document::begin_journal`], in
+    /// application order. `None` if the mark does not belong to this document's open
+    /// journals (e.g. the document was replaced in between).
+    pub fn end_journal(&mut self, mark: JournalMark) -> Option<Vec<JournalEntry>> {
+        if self.journal.depth != mark.depth || mark.start > self.journal.entries.len() {
+            return None;
+        }
+        let entries = if self.journal.depth == 1 {
+            std::mem::take(&mut self.journal.entries)
+                .into_iter()
+                .skip(mark.start)
+                .collect()
+        } else {
+            self.journal.entries[mark.start..].to_vec()
+        };
+        self.journal.depth -= 1;
+        Some(entries)
+    }
+
     /// Applies a raw change (no history). Used by transactions, undo/redo and merges.
     pub fn apply(&mut self, change: &Change) -> Result<(), DocError> {
+        if self.journal.depth == 0 {
+            return self.apply_raw(change);
+        }
+        let before = change
+            .touched()
+            .and_then(|id| self.objects.get(&id).cloned());
+        self.apply_raw(change)?;
+        self.journal.entries.push(JournalEntry {
+            change: change.clone(),
+            before,
+        });
+        Ok(())
+    }
+
+    fn apply_raw(&mut self, change: &Change) -> Result<(), DocError> {
         match change {
             Change::InsertObject { object, index } => {
                 if self.by_name(&object.name).is_some() {
                     return Err(DocError::DuplicateName(object.name.clone()));
                 }
                 let index = (*index).min(self.objects.len());
-                self.objects.shift_insert(index, object.id, object.clone());
+                self.objects
+                    .shift_insert(index, object.id, Arc::new(object.clone()));
+                let ix = Arc::make_mut(&mut self.index);
+                ix.names.insert(object.name.clone(), object.id);
+                ix.set_refs(object);
+                self.deps.take();
             }
             Change::RemoveObject { object, .. } => {
-                self.objects
+                let removed = self
+                    .objects
                     .shift_remove(&object.id)
                     .ok_or(DocError::NotFound(object.id))?;
                 self.states.remove(&object.id);
                 self.outputs.remove(&object.id);
+                let ix = Arc::make_mut(&mut self.index);
+                if ix.names.get(&removed.name) == Some(&object.id) {
+                    ix.names.remove(&removed.name);
+                }
+                ix.drop_refs(object.id);
+                self.deps.take();
             }
             Change::SetProperty { id, key, new, .. } => {
-                let o = self.objects.get_mut(id).ok_or(DocError::NotFound(*id))?;
+                let o = Arc::make_mut(self.objects.get_mut(id).ok_or(DocError::NotFound(*id))?);
                 match new {
                     Some(v) => {
                         o.props.insert(key.clone(), v.clone());
@@ -416,20 +544,30 @@ impl Document {
                         o.props.shift_remove(key);
                     }
                 }
+                Arc::make_mut(&mut self.index).set_refs(o);
+                self.deps.take();
             }
             Change::Rename { id, new, .. } => {
                 if self.by_name(new).is_some_and(|o| o.id != *id) {
                     return Err(DocError::DuplicateName(new.clone()));
                 }
-                let o = self.objects.get_mut(id).ok_or(DocError::NotFound(*id))?;
-                o.name = new.clone();
+                let o = Arc::make_mut(self.objects.get_mut(id).ok_or(DocError::NotFound(*id))?);
+                let old = std::mem::replace(&mut o.name, new.clone());
+                let ix = Arc::make_mut(&mut self.index);
+                if ix.names.get(&old) == Some(id) {
+                    ix.names.remove(&old);
+                }
+                ix.names.insert(new.clone(), *id);
+                self.deps.take();
             }
             Change::SetInputs { id, new, .. } => {
-                let o = self.objects.get_mut(id).ok_or(DocError::NotFound(*id))?;
+                let o = Arc::make_mut(self.objects.get_mut(id).ok_or(DocError::NotFound(*id))?);
                 o.inputs = new.clone();
+                Arc::make_mut(&mut self.index).set_refs(o);
+                self.deps.take();
             }
             Change::SetSuppressed { id, value } => {
-                let o = self.objects.get_mut(id).ok_or(DocError::NotFound(*id))?;
+                let o = Arc::make_mut(self.objects.get_mut(id).ok_or(DocError::NotFound(*id))?);
                 o.suppressed = *value;
             }
             Change::SetRollback { old, new } => {
@@ -465,6 +603,8 @@ impl Document {
                     )));
                 }
                 self.objects.move_index(*from, *to);
+                // L'ordre de la carte des dépendances suit celui du document.
+                self.deps.take();
             }
         }
         if let Some(id) = change.touched() {
@@ -478,17 +618,15 @@ impl Document {
         self.mark_dirty_many([id]);
     }
 
-    /// Marks objects and everything downstream as needing recompute (one dependency
-    /// analysis for all of them).
+    /// Marks objects and everything downstream as needing recompute. Uses the reverse
+    /// dependency index: the cost is proportional to the objects reached.
     pub fn mark_dirty_many(&mut self, ids: impl IntoIterator<Item = ObjectId>) {
         let roots: HashSet<ObjectId> = ids
             .into_iter()
             .filter(|id| self.objects.contains_key(id))
             .collect();
-        // Fast path: nothing evaluated yet downstream (e.g. while building a document).
         let mut stack: Vec<ObjectId> = roots.iter().copied().collect();
         let mut seen = HashSet::new();
-        let mut deps: Option<IndexMap<ObjectId, Vec<ObjectId>>> = None;
         while let Some(cur) = stack.pop() {
             if !seen.insert(cur) {
                 continue;
@@ -502,15 +640,7 @@ impl Document {
                 // Already dirty: its dependants are dirty too.
                 continue;
             }
-            if self.states.values().all(|s| *s == ObjectState::Dirty) {
-                continue;
-            }
-            let map = deps.get_or_insert_with(|| self.dependency_map());
-            for (o, ins) in map.iter() {
-                if ins.contains(&cur) {
-                    stack.push(*o);
-                }
-            }
+            stack.extend(self.users_of(cur));
         }
     }
 
@@ -523,28 +653,13 @@ impl Document {
     }
 }
 
-/// References used by an expression; unparsable expressions have none (their error is
-/// reported at recompute). Results are memoized: documents re-evaluate the same sources
-/// many times when building dependency maps.
-pub(crate) fn expr_references(src: &str) -> std::sync::Arc<Vec<String>> {
-    use std::sync::{Arc, Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Vec<String>>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().ok().and_then(|c| c.get(src).cloned()) {
-        return hit;
-    }
-    let refs: Arc<Vec<String>> = Arc::new(
-        gustave_expr::parse(src)
-            .map(|e| e.references().into_iter().collect())
-            .unwrap_or_default(),
-    );
-    if let Ok(mut c) = cache.lock() {
-        if c.len() > 100_000 {
-            c.clear();
-        }
-        c.insert(src.to_string(), refs.clone());
-    }
-    refs
+/// Ids of the objects named by the head of the paths an expression references.
+pub(crate) fn expr_dependencies(names: &HashMap<String, ObjectId>, src: &str) -> Vec<ObjectId> {
+    crate::index::parsed_expr(src)
+        .refs
+        .iter()
+        .filter_map(|p| names.get(path_head(p)).copied())
+        .collect()
 }
 
 impl Transaction<'_> {
@@ -585,7 +700,7 @@ impl Transaction<'_> {
             .objects
             .get_full(&id)
             .ok_or(DocError::NotFound(id))?;
-        let object = object.clone();
+        let object = (**object).clone();
         if !users.is_empty() {
             let users = users
                 .iter()

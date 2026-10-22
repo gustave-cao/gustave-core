@@ -25,7 +25,6 @@
 //!   d'annulation, refaire possible.
 
 use crate::{Change, DocError, Document, ObjectId, Transaction, Value};
-use std::collections::HashMap;
 
 /// Kinds of objects that are global: never rolled back wherever they are in the order,
 /// and exempt from the order rule (parameters).
@@ -94,31 +93,18 @@ impl Document {
     /// Direct dependencies of one object (see [`Document::dependency_map`]).
     pub fn object_dependencies(&self, id: ObjectId) -> Vec<ObjectId> {
         match self.objects.get(&id) {
-            Some(o) => self.deps_of(o, &self.names()),
+            Some(o) => self.deps_of(o),
             None => Vec::new(),
         }
     }
 
     /// Objects a single value refers to (references and names used in expressions).
     pub(crate) fn value_dependencies(&self, v: &Value) -> Vec<ObjectId> {
-        let names = self.names();
         let mut deps = v.referenced_ids();
         if let Value::Expr(src) = v {
-            for path in crate::document::expr_references(src).iter() {
-                let head = path.split('.').next().unwrap_or(path);
-                if let Some(id) = names.get(head) {
-                    deps.push(*id);
-                }
-            }
+            deps.extend(crate::document::expr_dependencies(&self.index.names, src));
         }
         deps
-    }
-
-    pub(crate) fn names(&self) -> HashMap<&str, ObjectId> {
-        self.objects
-            .values()
-            .map(|o| (o.name.as_str(), o.id))
-            .collect()
     }
 
     fn name_of(&self, id: ObjectId) -> String {
@@ -152,7 +138,7 @@ impl Document {
         if is_global_kind(&moved.kind) {
             return Ok(());
         }
-        let deps = self.dependency_map();
+        let deps = self.dep_map();
         let global = |d: &ObjectId| self.get(*d).is_some_and(|o| is_global_kind(&o.kind));
         for d in deps.get(&id).into_iter().flatten() {
             let Some(pd) = self.position(*d) else {
@@ -165,7 +151,7 @@ impl Document {
                 });
             }
         }
-        for (u, ins) in &deps {
+        for (u, ins) in deps.iter() {
             if !ins.contains(&id) || global(u) {
                 continue;
             }

@@ -3,7 +3,35 @@ use crate::{Document, EvalContext, FeatureRegistry, ObjectId, ObjectState};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+/// Cooperative cancellation of a recompute ([`Document::recompute_cancellable`]): cheap to
+/// clone (shared flag), set from any thread with [`CancelToken::cancel`].
+///
+/// Le recalcul vérifie le jeton avant chaque objet : un objet en cours d'évaluation va au
+/// bout, ceux qui restent sont laissés `Dirty` (aucun état partiel : un objet est soit
+/// évalué, soit à recalculer).
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    /// A fresh, non-cancelled token.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests cancellation (idempotent).
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// `true` once [`CancelToken::cancel`] was called on this token or a clone of it.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 /// Result of a recompute pass.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -16,6 +44,10 @@ pub struct RecomputeReport {
     pub timings_us: Vec<(String, u128)>,
     /// Total time in microseconds.
     pub total_us: u128,
+    /// The pass was cancelled ([`CancelToken`]): some dirty objects were not evaluated and
+    /// stay `Dirty`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
 }
 
 impl Document {
@@ -27,8 +59,21 @@ impl Document {
     /// Objects caught in a dependency cycle are put in error with the cycle described;
     /// objects whose inputs failed are `Blocked`. Errors never abort the whole pass.
     pub fn recompute(&mut self, registry: &FeatureRegistry) -> RecomputeReport {
+        self.recompute_cancellable(registry, &CancelToken::new())
+    }
+
+    /// [`Document::recompute`] that stops early when `cancel` is set: objects not yet
+    /// evaluated stay `Dirty` and the report says `cancelled`. The document is always
+    /// consistent (each object is either evaluated or dirty), and a later pass finishes
+    /// the work. Results do not depend on cancellation: a completed pass gives exactly
+    /// what [`Document::recompute`] gives.
+    pub fn recompute_cancellable(
+        &mut self,
+        registry: &FeatureRegistry,
+        cancel: &CancelToken,
+    ) -> RecomputeReport {
         let start = Instant::now();
-        let deps = self.dependency_map();
+        let deps = self.dep_map();
         // Objets sous la barre de reprise : ni évalués ni affichés, à recalculer quand la
         // barre redescendra.
         let rolled: HashSet<ObjectId> = self.rolled_back().into_iter().collect();
@@ -106,57 +151,71 @@ impl Document {
 
         let mut outputs = std::mem::take(&mut self.outputs);
         for wave in waves {
+            if cancel.is_cancelled() {
+                report.cancelled = true;
+                break;
+            }
             let doc: &Document = self;
-            let results: Vec<(ObjectId, ObjectState, Option<crate::Outputs>, u128)> = wave
-                .par_iter()
-                .filter_map(|id| {
-                    let obj = doc.objects.get(id)?;
-                    let t0 = Instant::now();
-                    let failed_input = deps[id].iter().find_map(|d| match doc.states.get(d) {
-                        Some(ObjectState::Error(_) | ObjectState::Blocked(_)) => {
-                            doc.get(*d).map(|o| o.name.clone())
-                        }
-                        _ => None,
-                    });
-                    let rolled_input = deps[id]
-                        .iter()
-                        .find(|d| rolled.contains(d))
-                        .and_then(|d| doc.get(*d).map(|o| o.name.clone()));
-                    let (state, out) = if obj.suppressed {
-                        (ObjectState::Ok, None)
-                    } else if let Some(name) = rolled_input {
-                        (
-                            ObjectState::Blocked(format!(
-                                "input `{name}` is below the rollback bar"
-                            )),
-                            None,
-                        )
-                    } else if let Some(name) = failed_input {
-                        (
-                            ObjectState::Blocked(format!("input `{name}` is in error")),
-                            None,
-                        )
-                    } else {
-                        let ctx = EvalContext {
-                            doc,
-                            outputs: &outputs,
-                        };
-                        let result = match registry.get(&obj.kind) {
-                            Some(f) => f.evaluate(&ctx, obj),
-                            None => evaluate_generic(&ctx, obj),
-                        };
-                        match result {
-                            Ok(out) => (ObjectState::Ok, Some(out)),
-                            Err(e) => (ObjectState::Error(e), None),
-                        }
+            let eval = |id: &ObjectId| {
+                // Annulé : l'objet reste `Dirty` (il n'est pas compté comme évalué).
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                let obj = doc.objects.get(id)?;
+                let t0 = Instant::now();
+                let failed_input = deps[id].iter().find_map(|d| match doc.states.get(d) {
+                    Some(ObjectState::Error(_) | ObjectState::Blocked(_)) => {
+                        doc.get(*d).map(|o| o.name.clone())
+                    }
+                    _ => None,
+                });
+                let rolled_input = deps[id]
+                    .iter()
+                    .find(|d| rolled.contains(d))
+                    .and_then(|d| doc.get(*d).map(|o| o.name.clone()));
+                let (state, out) = if obj.suppressed {
+                    (ObjectState::Ok, None)
+                } else if let Some(name) = rolled_input {
+                    (
+                        ObjectState::Blocked(format!("input `{name}` is below the rollback bar")),
+                        None,
+                    )
+                } else if let Some(name) = failed_input {
+                    (
+                        ObjectState::Blocked(format!("input `{name}` is in error")),
+                        None,
+                    )
+                } else {
+                    let ctx = EvalContext {
+                        doc,
+                        outputs: &outputs,
                     };
-                    Some((*id, state, out, t0.elapsed().as_micros()))
-                })
-                .collect();
+                    let result = match registry.get(&obj.kind) {
+                        Some(f) => f.evaluate(&ctx, obj),
+                        None => evaluate_generic(&ctx, obj),
+                    };
+                    match result {
+                        Ok(out) => (ObjectState::Ok, Some(out)),
+                        Err(e) => (ObjectState::Error(e), None),
+                    }
+                };
+                Some((*id, state, out, t0.elapsed().as_micros()))
+            };
+            // Vague d'un seul objet (chaîne de fonctions d'un corps) : pas de détour par le
+            // pool rayon. Le résultat est le même, dans le même ordre.
+            let results: Vec<(ObjectId, ObjectState, Option<crate::Outputs>, u128)> =
+                if wave.len() == 1 {
+                    wave.iter().filter_map(eval).collect()
+                } else {
+                    wave.par_iter().filter_map(eval).collect()
+                };
+            if results.len() < wave.len() {
+                report.cancelled = true;
+            }
             for (id, state, out, us) in results {
                 match out {
                     Some(o) => {
-                        outputs.insert(id, o);
+                        outputs.insert(id, Arc::new(o));
                     }
                     None => {
                         outputs.remove(&id);

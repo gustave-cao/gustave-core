@@ -1,7 +1,8 @@
 //! Semantic differences between two documents.
 
-use gustave_document::{Document, ObjectId, Value};
+use gustave_document::{Change, Document, JournalEntry, Metadata, Object, ObjectId, Value};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fmt;
 
 /// One semantic difference.
@@ -126,19 +127,7 @@ fn show(v: &Value) -> String {
 /// Computes the semantic differences from `a` to `b`.
 pub fn diff(a: &Document, b: &Document) -> Vec<DiffEntry> {
     let mut out = Vec::new();
-    for (field, old, new) in [
-        ("title", &a.meta.title, &b.meta.title),
-        ("length_unit", &a.meta.length_unit, &b.meta.length_unit),
-        ("angle_unit", &a.meta.angle_unit, &b.meta.angle_unit),
-    ] {
-        if old != new {
-            out.push(DiffEntry::Metadata {
-                field: field.into(),
-                old: old.clone(),
-                new: new.clone(),
-            });
-        }
-    }
+    metadata_entries(&a.meta, &b.meta, &mut out);
     let bar = |d: &Document| {
         d.rollback()
             .and_then(|r| d.get(r))
@@ -152,7 +141,8 @@ pub fn diff(a: &Document, b: &Document) -> Vec<DiffEntry> {
             new: bar_b,
         });
     }
-    for id in moved(a, b) {
+    let order_a: Vec<ObjectId> = a.objects().map(|o| o.id).collect();
+    for id in moved(&order_a, b) {
         if let Some(o) = b.get(id) {
             out.push(DiffEntry::Moved {
                 id,
@@ -161,77 +151,239 @@ pub fn diff(a: &Document, b: &Document) -> Vec<DiffEntry> {
         }
     }
     for oa in a.objects() {
-        let Some(ob) = b.get(oa.id) else {
-            out.push(DiffEntry::Removed {
-                id: oa.id,
-                name: oa.name.clone(),
-                kind: oa.kind.clone(),
-            });
-            continue;
-        };
-        if oa.name != ob.name {
-            out.push(DiffEntry::Renamed {
-                id: oa.id,
-                old: oa.name.clone(),
-                new: ob.name.clone(),
-            });
-        }
-        for (k, va) in &oa.props {
-            match ob.props.get(k) {
-                Some(vb) if vb == va => {}
-                vb => out.push(DiffEntry::Property {
-                    id: oa.id,
-                    object: ob.name.clone(),
-                    key: k.clone(),
-                    old: Some(show(va)),
-                    new: vb.map(show),
-                }),
-            }
-        }
-        for (k, vb) in &ob.props {
-            if !oa.props.contains_key(k) {
-                out.push(DiffEntry::Property {
-                    id: oa.id,
-                    object: ob.name.clone(),
-                    key: k.clone(),
-                    old: None,
-                    new: Some(show(vb)),
-                });
-            }
-        }
-        if oa.inputs != ob.inputs {
-            out.push(DiffEntry::Inputs {
-                id: oa.id,
-                object: ob.name.clone(),
-            });
-        }
-        if oa.suppressed != ob.suppressed {
-            out.push(DiffEntry::Suppressed {
-                id: oa.id,
-                object: ob.name.clone(),
-                value: ob.suppressed,
-            });
-        }
+        object_entries(oa, b.get(oa.id), &mut out);
     }
     for ob in b.objects() {
         if a.get(ob.id).is_none() {
-            out.push(DiffEntry::Added {
-                id: ob.id,
-                name: ob.name.clone(),
-                kind: ob.kind.clone(),
-            });
+            out.push(added(ob));
         }
     }
     out
 }
 
-/// Objects present in both documents whose relative order changed: those outside a
-/// longest common subsequence of the two orders (O(n log n)).
-fn moved(a: &Document, b: &Document) -> Vec<ObjectId> {
+/// Same result as [`diff`]`(before, after)`, computed from the journal of the changes that
+/// turned `before` into `after` ([`Document::begin_journal`]) and the metadata of `before`,
+/// without a copy of `before`: only the touched objects are compared. Used by the
+/// operation registry after every operation.
+pub fn diff_journal(
+    meta_before: &Metadata,
+    journal: &[JournalEntry],
+    after: &Document,
+) -> Vec<DiffEntry> {
+    let before = JournalBefore::new(journal);
+    let mut out = Vec::new();
+    metadata_entries(meta_before, &after.meta, &mut out);
+    // Barre de reprise : même règle que `Document::rollback` (ancre existante).
+    let rollback_a = meta_before.rollback.filter(|id| before.exists(after, *id));
+    if rollback_a != after.rollback() {
+        let name_a = rollback_a
+            .and_then(|id| before.object(after, id))
+            .map_or_else(|| "end".to_string(), |o| o.name.clone());
+        let name_b = after
+            .rollback()
+            .and_then(|r| after.get(r))
+            .map_or_else(|| "end".to_string(), |o| o.name.clone());
+        out.push(DiffEntry::Metadata {
+            field: "rollback".into(),
+            old: name_a,
+            new: name_b,
+        });
+    }
+    // Ordre d'avant : reconstruit seulement si l'opération a inséré, retiré ou déplacé.
+    let order_a = before.order(journal, after);
+    if let Some(order_a) = &order_a {
+        for id in moved(order_a, after) {
+            if let Some(o) = after.get(id) {
+                out.push(DiffEntry::Moved {
+                    id,
+                    object: o.name.clone(),
+                });
+            }
+        }
+    }
+    // Objets touchés qui existaient avant, dans l'ordre d'avant.
+    let mut existed: Vec<(usize, &Object)> = before
+        .touched
+        .iter()
+        .filter_map(|(id, o)| o.as_ref().map(|o| (*id, &**o)))
+        .map(|(id, o)| {
+            let pos = match &order_a {
+                Some(order) => order.iter().position(|x| *x == id),
+                None => after.position(id),
+            };
+            (pos.unwrap_or(usize::MAX), o)
+        })
+        .collect();
+    existed.sort_by_key(|(p, _)| *p);
+    for (_, oa) in existed {
+        object_entries(oa, after.get(oa.id), &mut out);
+    }
+    let mut appeared: Vec<(usize, &Object)> = before
+        .touched
+        .iter()
+        .filter(|(_, o)| o.is_none())
+        .filter_map(|(id, _)| Some((after.position(*id)?, after.get(*id)?)))
+        .collect();
+    appeared.sort_by_key(|(p, _)| *p);
+    out.extend(appeared.into_iter().map(|(_, o)| added(o)));
+    out
+}
+
+/// Objects as they were before a journal: the touched ones (`None`: absent before).
+struct JournalBefore {
+    touched: HashMap<ObjectId, Option<std::sync::Arc<Object>>>,
+}
+
+impl JournalBefore {
+    fn new(journal: &[JournalEntry]) -> Self {
+        let mut touched = HashMap::new();
+        for e in journal {
+            if let Some(id) = e.change.touched() {
+                // Le premier enregistrement donne l'état d'avant l'opération.
+                touched.entry(id).or_insert_with(|| e.before.clone());
+            }
+        }
+        Self { touched }
+    }
+
+    /// The object as it was before (untouched objects are unchanged in `after`).
+    fn object<'a>(&'a self, after: &'a Document, id: ObjectId) -> Option<&'a Object> {
+        match self.touched.get(&id) {
+            Some(o) => o.as_deref(),
+            None => after.get(id),
+        }
+    }
+
+    fn exists(&self, after: &Document, id: ObjectId) -> bool {
+        self.object(after, id).is_some()
+    }
+
+    /// Object order before the journal, when the journal changed it (`None`: same order as
+    /// `after` for the common objects and no object appeared or disappeared in between).
+    fn order(&self, journal: &[JournalEntry], after: &Document) -> Option<Vec<ObjectId>> {
+        let structural = journal.iter().any(|e| {
+            matches!(
+                e.change,
+                Change::InsertObject { .. }
+                    | Change::RemoveObject { .. }
+                    | Change::MoveObject { .. }
+            )
+        });
+        if !structural {
+            return None;
+        }
+        // On défait les changements de structure à l'envers sur la liste des identifiants.
+        let mut order: Vec<ObjectId> = after.objects().map(|o| o.id).collect();
+        for e in journal.iter().rev() {
+            match &e.change {
+                Change::InsertObject { object, .. } => {
+                    if let Some(p) = order.iter().position(|x| *x == object.id) {
+                        order.remove(p);
+                    }
+                }
+                Change::RemoveObject { object, index } => {
+                    order.insert((*index).min(order.len()), object.id);
+                }
+                Change::MoveObject { id, from, .. } => {
+                    if let Some(p) = order.iter().position(|x| x == id) {
+                        let x = order.remove(p);
+                        order.insert((*from).min(order.len()), x);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(order)
+    }
+}
+
+fn metadata_entries(a: &Metadata, b: &Metadata, out: &mut Vec<DiffEntry>) {
+    for (field, old, new) in [
+        ("title", &a.title, &b.title),
+        ("length_unit", &a.length_unit, &b.length_unit),
+        ("angle_unit", &a.angle_unit, &b.angle_unit),
+    ] {
+        if old != new {
+            out.push(DiffEntry::Metadata {
+                field: field.into(),
+                old: old.clone(),
+                new: new.clone(),
+            });
+        }
+    }
+}
+
+fn added(ob: &Object) -> DiffEntry {
+    DiffEntry::Added {
+        id: ob.id,
+        name: ob.name.clone(),
+        kind: ob.kind.clone(),
+    }
+}
+
+/// Differences of one object present before (`oa`) and maybe after (`ob`).
+fn object_entries(oa: &Object, ob: Option<&Object>, out: &mut Vec<DiffEntry>) {
+    let Some(ob) = ob else {
+        out.push(DiffEntry::Removed {
+            id: oa.id,
+            name: oa.name.clone(),
+            kind: oa.kind.clone(),
+        });
+        return;
+    };
+    if oa.name != ob.name {
+        out.push(DiffEntry::Renamed {
+            id: oa.id,
+            old: oa.name.clone(),
+            new: ob.name.clone(),
+        });
+    }
+    for (k, va) in &oa.props {
+        match ob.props.get(k) {
+            Some(vb) if vb == va => {}
+            vb => out.push(DiffEntry::Property {
+                id: oa.id,
+                object: ob.name.clone(),
+                key: k.clone(),
+                old: Some(show(va)),
+                new: vb.map(show),
+            }),
+        }
+    }
+    for (k, vb) in &ob.props {
+        if !oa.props.contains_key(k) {
+            out.push(DiffEntry::Property {
+                id: oa.id,
+                object: ob.name.clone(),
+                key: k.clone(),
+                old: None,
+                new: Some(show(vb)),
+            });
+        }
+    }
+    if oa.inputs != ob.inputs {
+        out.push(DiffEntry::Inputs {
+            id: oa.id,
+            object: ob.name.clone(),
+        });
+    }
+    if oa.suppressed != ob.suppressed {
+        out.push(DiffEntry::Suppressed {
+            id: oa.id,
+            object: ob.name.clone(),
+            value: ob.suppressed,
+        });
+    }
+}
+
+/// Objects present in both orders whose relative order changed: those outside a longest
+/// common subsequence of the two orders (O(n log n)). `a` is the order of the first
+/// document.
+fn moved(a: &[ObjectId], b: &Document) -> Vec<ObjectId> {
     // Positions in `b` of the common objects, in the order of `a`.
     let seq: Vec<(ObjectId, usize)> = a
-        .objects()
-        .filter_map(|o| b.position(o.id).map(|p| (o.id, p)))
+        .iter()
+        .filter_map(|id| b.position(*id).map(|p| (*id, p)))
         .collect();
     if seq.windows(2).all(|w| w[0].1 < w[1].1) {
         return Vec::new();

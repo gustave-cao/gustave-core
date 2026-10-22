@@ -63,11 +63,11 @@ impl Created {
     }
 }
 
-/// Merges the `created` field of an operation result with the objects that appeared
-/// between `before` and `after` (objects already listed are not repeated).
+/// Merges the `created` field of an operation result with the objects of `after` that did
+/// not exist before (`existed_before`), objects already listed are not repeated.
 pub(crate) fn collect_created(
     result: &serde_json::Value,
-    before: &Document,
+    existed_before: impl Fn(ObjectId) -> bool,
     after: &Document,
 ) -> Vec<Created> {
     let mut out: Vec<Created> = result
@@ -76,7 +76,7 @@ pub(crate) fn collect_created(
         .unwrap_or_default();
     let listed: HashSet<String> = out.iter().map(|c| c.id.clone()).collect();
     for o in after.objects() {
-        if before.get(o.id).is_none() && !listed.contains(&o.id.to_string()) {
+        if !existed_before(o.id) && !listed.contains(&o.id.to_string()) {
             out.push(Created::object(o));
         }
     }

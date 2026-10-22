@@ -1,6 +1,7 @@
 use crate::batch::BATCH_OP;
 use crate::created::{Created, collect_created};
 use crate::session::{AuditEntry, Session};
+use gustave_document::CancelToken;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -87,6 +88,11 @@ pub enum OpError {
     /// The operation failed.
     #[error("{0}")]
     Failed(String),
+    /// A cancellable dry run was cancelled before it finished
+    /// ([`Registry::preview_cancellable`]): a newer request superseded it. Nothing was
+    /// applied.
+    #[error("operation `{0}` cancelled")]
+    Cancelled(String),
 }
 
 impl From<gustave_document::DocError> for OpError {
@@ -403,7 +409,7 @@ impl Registry {
         id: &str,
         params: serde_json::Value,
     ) -> Result<(ExecResult, gustave_document::Document), OpError> {
-        self.preview_impl(session, id, params, false)
+        self.preview_impl(session, id, params, false, &CancelToken::new())
     }
 
     /// Preview for continuous interaction (ghost while the mouse moves, live drag): same as
@@ -418,7 +424,27 @@ impl Registry {
         id: &str,
         params: serde_json::Value,
     ) -> Result<(ExecResult, gustave_document::Document), OpError> {
-        self.preview_impl(session, id, params, true)
+        self.preview_impl(session, id, params, true, &CancelToken::new())
+    }
+
+    /// [`Registry::preview`] (or [`Registry::preview_interactive`] when `interactive`) that
+    /// can be abandoned: `cancel` is checked before the operation runs and between the
+    /// objects of the recomputes, and a cancelled preview returns [`OpError::Cancelled`].
+    /// Used by interfaces that compute previews in the background and only want the
+    /// latest one (pointer drag): stale requests are cancelled instead of computed.
+    ///
+    /// A cancelled preview applies nothing; it is not recorded in the audit log when the
+    /// origin is a human interface ([`crate::origin_allows_coalescing`]), and recorded as
+    /// failed otherwise.
+    pub fn preview_cancellable(
+        &self,
+        session: &mut Session,
+        id: &str,
+        params: serde_json::Value,
+        interactive: bool,
+        cancel: &CancelToken,
+    ) -> Result<(ExecResult, gustave_document::Document), OpError> {
+        self.preview_impl(session, id, params, interactive, cancel)
     }
 
     fn preview_impl(
@@ -427,14 +453,22 @@ impl Registry {
         id: &str,
         params: serde_json::Value,
         interactive: bool,
+        cancel: &CancelToken,
     ) -> Result<(ExecResult, gustave_document::Document), OpError> {
         let declared = self.op(id)?.spec().risk;
         let checked = crate::scope::confine_call(session, id, params.clone())
             .and_then(|p| self.authorize(session, id, &p, false).map(|risk| (risk, p)));
         let outcome = match checked {
-            Ok((risk, p)) => self.dry_run(session, id, p).map(|r| (risk, r)),
+            Ok((risk, p)) => self.dry_run(session, id, p, cancel).map(|r| (risk, r)),
             Err(e) => Err(e),
         };
+        if matches!(outcome, Err(OpError::Cancelled(_)))
+            && crate::session::origin_allows_coalescing(&session.origin)
+        {
+            // Aperçu de l'interface abandonné au profit d'un plus récent : rien n'a été
+            // montré ni appliqué, l'audit ne garde que les aperçus menés à terme.
+            return outcome.map(|(_, r)| r);
+        }
         let risk = outcome.as_ref().map_or(declared, |(r, _)| *r);
         let audited = outcome.as_ref().map(|_| ()).map_err(Clone::clone);
         session.record_audit(audit_entry(
@@ -455,25 +489,59 @@ impl Registry {
         session: &mut Session,
         id: &str,
         params: serde_json::Value,
+        cancel: &CancelToken,
     ) -> Result<(ExecResult, gustave_document::Document), OpError> {
+        let cancelled = || OpError::Cancelled(id.to_string());
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
         // Recalcul en place d'abord (ce ne sont que des caches) : la copie part d'un document
         // à jour et seul ce que l'opération touche est recalculé — sinon chaque aperçu
         // recalculerait à nouveau les objets sales du document d'origine.
-        session.doc.recompute(&session.features);
+        if session
+            .doc
+            .recompute_cancellable(&session.features, cancel)
+            .cancelled
+        {
+            return Err(cancelled());
+        }
+        // Copie bon marché : objets, sorties et historique sont partagés (`Arc`).
         let mut scratch = session.dry_run_copy();
-        let result = self.run_handler(&mut scratch, id, params)?;
-        let report = scratch.doc.recompute(&scratch.features);
+        let (result, journal) = self.run_journaled(&mut scratch, id, params);
+        let result = result?;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let report = scratch.doc.recompute_cancellable(&scratch.features, cancel);
+        if report.cancelled {
+            return Err(cancelled());
+        }
+        let (changes, created) = journal.report(&result, &scratch.doc);
         Ok((
             ExecResult {
                 op: id.to_string(),
-                created: collect_created(&result, &session.doc, &scratch.doc),
+                created,
                 result,
-                changes: changes(&session.doc, &scratch.doc),
+                changes,
                 dry_run: true,
                 errors: report.errors,
             },
             scratch.doc,
         ))
+    }
+
+    /// Runs a handler while journaling the document changes ([`Journaled`]).
+    fn run_journaled(
+        &self,
+        session: &mut Session,
+        id: &str,
+        params: serde_json::Value,
+    ) -> (Result<serde_json::Value, OpError>, Journaled) {
+        let meta = session.doc.meta.clone();
+        let mark = session.doc.begin_journal();
+        let result = self.run_handler(session, id, params);
+        let entries = session.doc.end_journal(mark);
+        (result, Journaled { meta, entries })
     }
 
     fn run_inner(
@@ -484,19 +552,67 @@ impl Registry {
         opts: ExecOptions,
     ) -> Result<ExecResult, OpError> {
         if opts.dry_run {
-            return self.dry_run(session, id, params).map(|(r, _)| r);
+            return self
+                .dry_run(session, id, params, &CancelToken::new())
+                .map(|(r, _)| r);
         }
-        let before = session.doc.clone();
-        let result = self.run_handler(session, id, params)?;
+        // Pas de copie du document : les changements sont déduits du journal des `Change`s
+        // appliqués par l'opération (même résultat qu'un diff complet avant/après).
+        let (result, journal) = self.run_journaled(session, id, params);
+        let result = result?;
         let report = session.doc.recompute(&session.features);
+        let (changes, created) = journal.report(&result, &session.doc);
         Ok(ExecResult {
             op: id.to_string(),
-            created: collect_created(&result, &before, &session.doc),
+            created,
             result,
-            changes: changes(&before, &session.doc),
+            changes,
             dry_run: false,
             errors: report.errors,
         })
+    }
+}
+
+/// What an operation changed, recorded while it ran: the metadata before it and the
+/// journal of the applied changes ([`gustave_document::Document::begin_journal`]).
+struct Journaled {
+    meta: gustave_document::Metadata,
+    entries: Option<Vec<gustave_document::JournalEntry>>,
+}
+
+impl Journaled {
+    /// Human-readable changes (as [`gustave_vcs::diff`] of the documents before and after)
+    /// and created objects.
+    fn report(
+        &self,
+        result: &serde_json::Value,
+        after: &gustave_document::Document,
+    ) -> (Vec<String>, Vec<Created>) {
+        let Some(entries) = &self.entries else {
+            // Journal perdu : le document a été remplacé pendant l'opération (aucune
+            // opération ne le fait aujourd'hui). On le signale plutôt que de se taire.
+            return (
+                vec!["~ document replaced".to_string()],
+                collect_created(result, |_| true, after),
+            );
+        };
+        let changes = gustave_vcs::diff_journal(&self.meta, entries, after)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let mut existed: std::collections::HashMap<gustave_document::ObjectId, bool> =
+            std::collections::HashMap::new();
+        for e in entries {
+            if let Some(id) = e.change.touched() {
+                existed.entry(id).or_insert(e.before.is_some());
+            }
+        }
+        let created = collect_created(
+            result,
+            |id| existed.get(&id).copied().unwrap_or(true),
+            after,
+        );
+        (changes, created)
     }
 }
 
@@ -522,11 +638,4 @@ fn audit_entry<T>(
         interactive,
         repeat: 0,
     }
-}
-
-fn changes(a: &gustave_document::Document, b: &gustave_document::Document) -> Vec<String> {
-    gustave_vcs::diff(a, b)
-        .iter()
-        .map(ToString::to_string)
-        .collect()
 }
