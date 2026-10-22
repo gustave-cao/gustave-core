@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" width="88" align="right" alt="Logo Gustave">
+
 # gustave-core
 
 Crates partagées de la suite Gustave : math, unités, expressions, géométrie 2D,
