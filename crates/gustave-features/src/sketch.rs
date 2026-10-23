@@ -122,9 +122,11 @@ impl Feature for SketchFeature {
         out.extend(dims);
         // Cotes de référence (pilotées) : valeur mesurée, lisible dans les expressions.
         for id in sketch.driven() {
-            if let Some(c) = sketch.constraint(*id)
-                && let (Some(v), Some(dim)) = (c.value(), constraint_dimension(c))
-            {
+            // Pas de `if let` chaînés : MSRV 1.85 du cœur.
+            let measured = sketch
+                .constraint(*id)
+                .and_then(|c| Some((c.value()?, constraint_dimension(c)?)));
+            if let Some((v, dim)) = measured {
                 out.insert(
                     format!("dim_{}", id.0),
                     Value::Quantity(Quantity::from_base(v, dim)),
