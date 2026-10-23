@@ -20,7 +20,10 @@
 //! mouvement (les aperçus consécutifs ne font qu'une entrée d'audit), puis
 //! `Registry::execute` une seule fois au relâchement.
 
-use crate::sketch::{SKETCH_KIND, eval_in, sk, sketch_created, sketch_obj, solve_checked, store};
+use crate::sketch::{
+    SKETCH_KIND, dim_source, dim_value, eval_in, sk, sketch_created, sketch_obj, solve_checked,
+    store,
+};
 use gustave_api::{Created, OpError, Registry, Risk, Session, TypedOp};
 use gustave_document::{Document, ObjectState, Value};
 use gustave_math::Point2;
@@ -186,6 +189,44 @@ pub struct CoincidentWith {
     pub point: u32,
 }
 
+/// Kind of a driving dimension created with a drawn shape (dynamic input).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawDimKind {
+    /// Line: length (distance between its ends).
+    Length,
+    /// Line: inclination from the X axis.
+    Angle,
+    /// Rectangle: horizontal side.
+    Width,
+    /// Rectangle: vertical side.
+    Height,
+    /// Circle or arc: radius.
+    Radius,
+    /// Circle or arc: diameter.
+    Diameter,
+    /// Arc: sweep angle.
+    Sweep,
+}
+
+impl DrawDimKind {
+    /// `true` for angles (a plain number is read in degrees).
+    pub fn is_angular(self) -> bool {
+        matches!(self, DrawDimKind::Angle | DrawDimKind::Sweep)
+    }
+}
+
+/// A driving dimension created together with the shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DrawDimension {
+    /// What it measures.
+    pub kind: DrawDimKind,
+    /// Value: number (mm / deg), quantity, expression or parameter name.
+    pub value: String,
+}
+
 /// Parameters of `sketch.draw`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DrawParams {
@@ -205,6 +246,11 @@ pub struct DrawParams {
     /// Construction geometry (lines, circles and arcs).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub construction: bool,
+    /// Driving dimensions to create with the shape (values typed while drawing): `length`
+    /// / `angle` for a line, `width` / `height` for a rectangle, `radius` / `diameter`
+    /// for a circle, `radius` / `sweep` for an arc.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dimensions: Vec<DrawDimension>,
 }
 
 impl DrawParams {
@@ -231,6 +277,36 @@ impl DrawParams {
         if self.horizontal && self.vertical {
             return Err("a line cannot be both horizontal and vertical".into());
         }
+        let mut seen = std::collections::BTreeSet::new();
+        for d in &self.dimensions {
+            use DrawDimKind as K;
+            let ok = match self.shape {
+                Shape::Line { .. } => matches!(d.kind, K::Length | K::Angle),
+                Shape::Rectangle { .. } => matches!(d.kind, K::Width | K::Height),
+                Shape::Circle { .. } => matches!(d.kind, K::Radius | K::Diameter),
+                Shape::Arc { .. } => matches!(d.kind, K::Radius | K::Diameter | K::Sweep),
+                Shape::Point { .. } => false,
+            };
+            if !ok {
+                return Err(format!(
+                    "a {:?} dimension does not apply to a {}",
+                    d.kind,
+                    self.shape.name()
+                ));
+            }
+            if d.value.trim().is_empty() {
+                return Err(format!("empty value for the {:?} dimension", d.kind));
+            }
+            if !seen.insert(d.kind) {
+                return Err(format!("{:?} given twice", d.kind));
+            }
+        }
+        if seen.contains(&DrawDimKind::Radius) && seen.contains(&DrawDimKind::Diameter) {
+            return Err("give either a radius or a diameter".into());
+        }
+        if (self.horizontal || self.vertical) && seen.contains(&DrawDimKind::Angle) {
+            return Err("an inclined line cannot also be horizontal or vertical".into());
+        }
         Ok(())
     }
 }
@@ -244,6 +320,9 @@ pub struct DrawResult {
     pub handles: BTreeMap<String, u32>,
     /// Ids of the created constraints.
     pub constraints: Vec<u32>,
+    /// Ids of the created driving dimensions, in the order of `dimensions`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dimensions: Vec<u32>,
     /// Everything created, in the uniform form shared by every operation (lines, points,
     /// constraints…).
     #[serde(default)]
@@ -423,7 +502,128 @@ fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
         out.constraints
             .push(sketch.add_constraint(c).map_err(sk)?.0);
     }
+    for d in &p.dimensions {
+        let c = dimension_constraint(sketch, p, &out, d.kind)?;
+        let id = sketch.add_constraint(c).map_err(sk)?;
+        out.constraints.push(id.0);
+        out.dimensions.push(id.0);
+    }
     Ok(out)
+}
+
+/// The dimensional constraint of a typed value, on the handles of the new shape.
+fn dimension_constraint(
+    sketch: &Sketch,
+    p: &DrawParams,
+    out: &DrawResult,
+    kind: DrawDimKind,
+) -> Result<Constraint, OpError> {
+    use DrawDimKind as K;
+    use gustave_sketch::{ArcId, CircleId, CircularId};
+    let h = |h: Handle| -> Result<PointId, OpError> {
+        out.handle(h)
+            .map(|id| PointId(EntityId(id)))
+            .ok_or_else(|| OpError::Failed(format!("no `{}` handle", h.name())))
+    };
+    let first = || -> Result<EntityId, OpError> {
+        out.entities
+            .first()
+            .map(|id| EntityId(*id))
+            .ok_or_else(|| OpError::Failed("nothing drawn".into()))
+    };
+    let circular = || -> Result<CircularId, OpError> {
+        let e = first()?;
+        Ok(match p.shape {
+            Shape::Arc { .. } => CircularId::Arc(ArcId(e)),
+            _ => CircularId::Circle(CircleId(e)),
+        })
+    };
+    // Valeur provisoire : la mesure (la cote pilotante impose ensuite la sienne).
+    let c = match (kind, &p.shape) {
+        (K::Length, _) => Constraint::Distance {
+            a: h(Handle::Start)?,
+            b: h(Handle::End)?,
+            value: 0.0,
+        },
+        (K::Angle, _) => Constraint::Inclination {
+            line: LineId(first()?),
+            value: 0.0,
+        },
+        (K::Width, Shape::Rectangle { corner, opposite }) => {
+            let (a, b) = (h(Handle::Corner0)?, h(Handle::Corner1)?);
+            let (a, b) = if opposite[0] >= corner[0] {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            Constraint::HorizontalDistance { a, b, value: 0.0 }
+        }
+        (K::Height, Shape::Rectangle { corner, opposite }) => {
+            let (a, b) = (h(Handle::Corner1)?, h(Handle::Corner2)?);
+            let (a, b) = if opposite[1] >= corner[1] {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            Constraint::VerticalDistance { a, b, value: 0.0 }
+        }
+        (K::Radius, _) => Constraint::Radius {
+            circle: circular()?,
+            value: 1.0,
+        },
+        (K::Diameter, _) => Constraint::Diameter {
+            circle: circular()?,
+            value: 1.0,
+        },
+        (K::Sweep, _) => Constraint::ArcAngle {
+            arc: ArcId(first()?),
+            value: 1.0,
+        },
+        (k, _) => {
+            return Err(OpError::Failed(format!(
+                "a {k:?} dimension does not apply to a {}",
+                p.shape.name()
+            )));
+        }
+    };
+    let measured = sketch.measure(&c).unwrap_or(1.0);
+    Ok(with_value(c, measured))
+}
+
+/// `c` with its dimensional value replaced (radii and sweeps kept valid).
+fn with_value(c: Constraint, v: f64) -> Constraint {
+    let pos = |v: f64| if v > 0.0 { v } else { 1.0 };
+    match c {
+        Constraint::Distance { a, b, .. } => Constraint::Distance {
+            a,
+            b,
+            value: v.abs(),
+        },
+        Constraint::HorizontalDistance { a, b, .. } => {
+            Constraint::HorizontalDistance { a, b, value: v }
+        }
+        Constraint::VerticalDistance { a, b, .. } => {
+            Constraint::VerticalDistance { a, b, value: v }
+        }
+        Constraint::Inclination { line, .. } => Constraint::Inclination { line, value: v },
+        Constraint::Radius { circle, .. } => Constraint::Radius {
+            circle,
+            value: pos(v),
+        },
+        Constraint::Diameter { circle, .. } => Constraint::Diameter {
+            circle,
+            value: pos(v),
+        },
+        Constraint::ArcAngle { arc, .. } => Constraint::ArcAngle {
+            arc,
+            value: if v > 0.0 && v < std::f64::consts::TAU {
+                v
+            } else {
+                1.0
+            },
+        },
+        other => other,
+    }
 }
 
 fn draw(s: &mut Session, p: DrawParams) -> Result<DrawResult, OpError> {
@@ -441,6 +641,21 @@ fn draw(s: &mut Session, p: DrawParams) -> Result<DrawResult, OpError> {
         .get(id)
         .cloned()
         .ok_or_else(|| OpError::Failed("sketch vanished".into()))?;
+    let props: Vec<(String, Value)> = p
+        .dimensions
+        .iter()
+        .zip(&out.dimensions)
+        .map(|(d, id)| {
+            (
+                format!("dim_{id}"),
+                dim_value(&dim_source(&d.value, d.kind.is_angular())),
+            )
+        })
+        .collect();
+    let mut object = object;
+    for (k, v) in &props {
+        object.props.insert(k.clone(), v.clone());
+    }
     let mut trial = sketch.clone();
     if let Err(m) = solve_checked(&mut trial, &object, |v| eval_in(&s.doc, v)) {
         if !was_error {
@@ -455,7 +670,12 @@ fn draw(s: &mut Session, p: DrawParams) -> Result<DrawResult, OpError> {
     s.doc.transact(
         format!("Draw {} ({})", p.shape.name(), p.sketch),
         origin,
-        |t| store(t, id, sketch),
+        |t| {
+            for (k, v) in props {
+                t.set(id, &k, Some(v))?;
+            }
+            store(t, id, sketch)
+        },
     )?;
     Ok(out)
 }
@@ -606,6 +826,70 @@ mod tests {
         )
         .expect("undo");
         assert_eq!(sketch_of(&s.doc, "S").expect("s").entities().count(), 0);
+    }
+
+    #[test]
+    fn typed_values_become_driving_dimensions_in_the_same_step() {
+        let (r, mut s) = setup();
+        let undo = s.doc.undo_labels().len();
+        // Drawn roughly towards the lower left, typed 40 × 20.
+        let d = draw_json(
+            &r,
+            &mut s,
+            json!({"sketch": "S", "shape": {"rectangle": {"corner": [0, 0], "opposite": [-37, -22]}},
+                   "dimensions": [{"kind": "width", "value": "40"}, {"kind": "height", "value": "2 cm"}]}),
+        );
+        assert_eq!(s.doc.undo_labels().len(), undo + 1);
+        assert_eq!(d.dimensions.len(), 2);
+        let o = s.doc.by_name("S").expect("S");
+        assert_eq!(
+            o.props.get(&format!("dim_{}", d.dimensions[0])),
+            Some(&Value::Expr("40 mm".into()))
+        );
+        let sk = sketch_of(&s.doc, "S").expect("sketch");
+        let c0 = sk
+            .point(PointId(EntityId(d.handle(Handle::Corner0).expect("c0"))))
+            .expect("p");
+        let c2 = sk
+            .point(PointId(EntityId(d.handle(Handle::Corner2).expect("c2"))))
+            .expect("p");
+        assert!(((c0.x - c2.x).abs() - 40.0).abs() < 1e-6, "{c0:?} {c2:?}");
+        assert!(((c0.y - c2.y).abs() - 20.0).abs() < 1e-6, "{c0:?} {c2:?}");
+        assert!(c2.x < c0.x && c2.y < c0.y, "drawing direction kept");
+
+        // Line with length and angle, circle with a diameter, arc with radius and sweep.
+        let l = draw_json(
+            &r,
+            &mut s,
+            json!({"sketch": "S", "shape": {"line": {"start": [50, 0], "end": [60, 5]}},
+                   "dimensions": [{"kind": "length", "value": "10"}, {"kind": "angle", "value": "30"}]}),
+        );
+        let sk = sketch_of(&s.doc, "S").expect("sketch");
+        let (a, b) = sk.line(LineId(EntityId(l.entities[0]))).expect("line");
+        assert!((a.distance(b) - 10.0).abs() < 1e-6);
+        assert!(((b.y - a.y).atan2(b.x - a.x).to_degrees() - 30.0).abs() < 1e-6);
+        let a = draw_json(
+            &r,
+            &mut s,
+            json!({"sketch": "S", "shape": {"arc": {"center": [0, 50], "start": [8, 50], "end": [0, 58]}},
+                   "dimensions": [{"kind": "radius", "value": "10"}, {"kind": "sweep", "value": "120 deg"}]}),
+        );
+        let sk = sketch_of(&s.doc, "S").expect("sketch");
+        let g = sk
+            .arc(gustave_sketch::ArcId(EntityId(a.entities[0])))
+            .expect("arc");
+        assert!((g.radius - 10.0).abs() < 1e-6 && (g.sweep.to_degrees() - 120.0).abs() < 1e-6);
+        // Invalid combinations.
+        for p in [
+            json!({"sketch": "S", "shape": {"circle": {"center": [0, 0], "radius": 2}}, "dimensions": [{"kind": "width", "value": "3"}]}),
+            json!({"sketch": "S", "shape": {"circle": {"center": [0, 0], "radius": 2}}, "dimensions": [{"kind": "radius", "value": "3"}, {"kind": "diameter", "value": "3"}]}),
+            json!({"sketch": "S", "shape": {"line": {"start": [0, 0], "end": [1, 0]}}, "horizontal": true, "dimensions": [{"kind": "angle", "value": "3"}]}),
+        ] {
+            let e = r
+                .execute(&mut s, "sketch.draw", p, ExecOptions::default())
+                .expect_err("invalid");
+            assert!(matches!(e, OpError::InvalidParams { .. }), "{e}");
+        }
     }
 
     #[test]

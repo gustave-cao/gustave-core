@@ -5,11 +5,16 @@
 
 mod sketch;
 pub mod sketch_draw;
+pub mod sketch_edit;
 
-pub use sketch::{SKETCH_KIND, SketchFeature, register_sketch_ops, sketch_created};
+pub use sketch::{SKETCH_KIND, SketchFeature, dim_source, register_sketch_ops, sketch_created};
 pub use sketch_draw::{
-    CoincidentWith, DragParams, DragResult, DrawParams, DrawResult, Handle, Shape,
-    register_draw_ops, sketch_of,
+    CoincidentWith, DragParams, DragResult, DrawDimKind, DrawDimension, DrawParams, DrawResult,
+    Handle, Shape, register_draw_ops, sketch_of,
+};
+pub use sketch_edit::{
+    ConstrainKind, ConstrainParams, DeleteParams, DeleteResult, DimensionKind, DimensionParams,
+    DimensionResult, SetDrivenParams, constraints_for, infer_dimension, measured_text,
 };
 
 use gustave_api::{Registry, Session};
@@ -27,6 +32,7 @@ pub fn full_registry() -> Registry {
     let mut r = gustave_api::default_registry();
     register_sketch_ops(&mut r);
     register_draw_ops(&mut r);
+    sketch_edit::register_edit_ops(&mut r);
     r
 }
 

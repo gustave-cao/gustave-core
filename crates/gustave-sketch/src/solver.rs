@@ -1138,7 +1138,9 @@ impl Sketch {
     /// Solves the sketch with the given options, updating parameter values in place.
     pub fn solve_with(&mut self, opts: &SolverOptions) -> SolveReport {
         let eqs = self.equations();
-        self.run(&eqs, 0, opts, false)
+        let report = self.run(&eqs, 0, opts, false);
+        self.refresh_driven();
+        report
     }
 
     /// Computes diagnostics at the current parameter values without moving anything.
@@ -1209,6 +1211,7 @@ impl Sketch {
         if !report.converged && opts.rollback_on_failure {
             self.params = before;
         }
+        self.refresh_driven();
         Ok(report)
     }
 

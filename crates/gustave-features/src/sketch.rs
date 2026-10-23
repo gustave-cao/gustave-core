@@ -25,11 +25,9 @@ pub const SKETCH_KIND: &str = "sketch.sketch";
 const KIND: &str = SKETCH_KIND;
 
 /// Dimension (length or angle) expected by a dimensional constraint.
-fn constraint_dimension(c: &Constraint) -> Option<Dimension> {
-    let j = serde_json::to_value(c).ok()?;
-    let (name, body) = j.as_object()?.iter().next()?;
-    body.get("value")?;
-    Some(if name.contains("Angle") {
+pub(crate) fn constraint_dimension(c: &Constraint) -> Option<Dimension> {
+    c.value()?;
+    Some(if c.is_angular() {
         Dimension::ANGLE
     } else {
         Dimension::LENGTH
@@ -73,6 +71,10 @@ pub(crate) fn apply_dimensions(
         let c = sketch
             .constraint(id)
             .ok_or_else(|| format!("{k}: no constraint {n}"))?;
+        if sketch.is_driven(id) {
+            // Cote de référence : sa valeur suit la géométrie (sortie `dim_<n>` mesurée).
+            continue;
+        }
         let expected = constraint_dimension(c).ok_or_else(|| format!("{k}: not a dimension"))?;
         let value = eval(v).map_err(|e| format!("{k}: {e}"))?;
         let q = value
@@ -118,6 +120,17 @@ impl Feature for SketchFeature {
             Value::Json(serde_json::to_value(&report.entity_freedom).map_err(|e| e.to_string())?),
         );
         out.extend(dims);
+        // Cotes de référence (pilotées) : valeur mesurée, lisible dans les expressions.
+        for id in sketch.driven() {
+            if let Some(c) = sketch.constraint(*id)
+                && let (Some(v), Some(dim)) = (c.value(), constraint_dimension(c))
+            {
+                out.insert(
+                    format!("dim_{}", id.0),
+                    Value::Quantity(Quantity::from_base(v, dim)),
+                );
+            }
+        }
         Ok(out)
     }
 }
@@ -227,11 +240,11 @@ pub(crate) fn store(
 }
 
 /// Edits a sketch in one transaction; returns the closure result and what was created.
-fn edit<R>(
+pub(crate) fn edit<R>(
     s: &mut Session,
     sketch_name: &str,
     label: &str,
-    f: impl FnOnce(&mut Sketch, &mut Vec<(String, Value)>) -> Result<R, OpError>,
+    f: impl FnOnce(&mut Sketch, &mut Vec<(String, Option<Value>)>) -> Result<R, OpError>,
 ) -> Result<(R, Vec<Created>), OpError> {
     s.doc.recompute(&s.features);
     let (id, mut sketch) = sketch_obj(s, sketch_name)?;
@@ -243,14 +256,63 @@ fn edit<R>(
     s.doc
         .transact(format!("{label} ({sketch_name})"), origin, |t| {
             for (k, v) in props {
-                t.set(id, &k, Some(v))?;
+                t.set(id, &k, v)?;
             }
             store(t, id, sketch)
         })?;
     Ok((r, created))
 }
 
-fn dim_value(v: &str) -> Value {
+/// Refuses an edit that would make a solvable sketch unsolvable: `change` modifies a copy
+/// of the stored sketch, `props` the copy of the object's properties (dimension
+/// expressions); the copy is solved as the recompute would. A sketch already in error is
+/// left to the user (no check).
+pub(crate) fn check_solvable(
+    s: &mut Session,
+    sketch_name: &str,
+    props: &[(String, Option<Value>)],
+    change: impl FnOnce(&mut Sketch) -> Result<(), OpError>,
+) -> Result<(), OpError> {
+    s.doc.recompute(&s.features);
+    let (id, mut sketch) = sketch_obj(s, sketch_name)?;
+    change(&mut sketch)?;
+    if matches!(s.doc.state(id), gustave_document::ObjectState::Error(_)) {
+        return Ok(());
+    }
+    let mut object = s
+        .doc
+        .get(id)
+        .cloned()
+        .ok_or_else(|| OpError::Failed("sketch vanished".into()))?;
+    for (k, v) in props {
+        match v {
+            Some(v) => {
+                object.props.insert(k.clone(), v.clone());
+            }
+            None => {
+                object.props.shift_remove(k);
+            }
+        }
+    }
+    solve_checked(&mut sketch, &object, |v| eval_in(&s.doc, v))
+        .map(|_| ())
+        .map_err(|m| OpError::Failed(format!("the sketch would not solve: {m}")))
+}
+
+/// Source text of a dimension value: a plain number gets the unit of the dimension
+/// (`30` → `30 deg` for an angle, `12` → `12 mm` for a length); anything else (quantity,
+/// expression, parameter name) is kept as typed. A leading `=` is dropped.
+pub fn dim_source(text: &str, angular: bool) -> String {
+    let t = text.trim();
+    let t = t.strip_prefix('=').map(str::trim).unwrap_or(t);
+    if t.parse::<f64>().is_ok() {
+        format!("{t} {}", if angular { "deg" } else { "mm" })
+    } else {
+        t.to_string()
+    }
+}
+
+pub(crate) fn dim_value(v: &str) -> Value {
     match v.trim().strip_prefix('=') {
         Some(e) => Value::Expr(e.trim().to_string()),
         None => Value::Expr(v.trim().to_string()),
@@ -563,7 +625,7 @@ pub fn register_sketch_ops(r: &mut Registry) {
                     if !is_dim {
                         return Err(OpError::Failed("`value` is only valid for dimensional constraints".into()));
                     }
-                    props.push((format!("dim_{}", id.0), dim_value(v)));
+                    props.push((format!("dim_{}", id.0), Some(dim_value(v))));
                 }
                 Ok(id.0)
             })
@@ -628,14 +690,26 @@ pub fn register_sketch_ops(r: &mut Registry) {
             json!({"sketch": "Profile", "constraint": 4, "value": "width * 2"}),
         )],
         |s, p: DimParams| {
-            edit(s, &p.sketch, "Set dimension", |sk_, props| {
+            let key = format!("dim_{}", p.constraint);
+            let value = dim_value(&p.value);
+            check_solvable(s, &p.sketch, &[(key.clone(), Some(value.clone()))], |sk_| {
                 let c = sk_
                     .constraint(ConstraintId(p.constraint))
                     .ok_or_else(|| OpError::Failed(format!("no constraint {}", p.constraint)))?;
                 if constraint_dimension(c).is_none() {
                     return Err(OpError::Failed("not a dimensional constraint".into()));
                 }
-                props.push((format!("dim_{}", p.constraint), dim_value(&p.value)));
+                if sk_.is_driven(ConstraintId(p.constraint)) {
+                    return Err(OpError::Failed(format!(
+                        "dimension {} is a driven (reference) dimension: use sketch.set_driven \
+                         with \"driven\": false to drive it",
+                        p.constraint
+                    )));
+                }
+                Ok(())
+            })?;
+            edit(s, &p.sketch, "Set dimension", |_, props| {
+                props.push((key, Some(value)));
                 Ok(())
             })
             .map(|_| ())
@@ -706,8 +780,8 @@ pub fn register_sketch_ops(r: &mut Registry) {
                     })
                     .map_err(sk)?;
                 }
-                props.push((format!("dim_{}", wd.0), dim_value(&p.width)));
-                props.push((format!("dim_{}", hd.0), dim_value(&p.height)));
+                props.push((format!("dim_{}", wd.0), Some(dim_value(&p.width))));
+                props.push((format!("dim_{}", hd.0), Some(dim_value(&p.height))));
                 Ok(RectIds {
                     lines: lines.iter().map(|l| l.0.0).collect(),
                     corners: ends.iter().map(|e| e.0.0.0).collect(),

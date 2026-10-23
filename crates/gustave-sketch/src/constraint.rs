@@ -1,6 +1,6 @@
 //! Geometric and dimensional constraints.
 
-use crate::ids::{CircularId, EntityId, LineId, PointId};
+use crate::ids::{ArcId, CircularId, EntityId, LineId, PointId};
 use gustave_math::Point2;
 use serde::{Deserialize, Serialize};
 
@@ -167,6 +167,21 @@ pub enum Constraint {
         /// Diameter in millimetres (must be `> 0`).
         value: f64,
     },
+    /// Inclination of a line: angle from the X axis to the line direction
+    /// (counter-clockwise), modulo π.
+    Inclination {
+        /// The line.
+        line: LineId,
+        /// Angle in radians.
+        value: f64,
+    },
+    /// Sweep of an arc: counter-clockwise angle from the start radius to the end radius.
+    ArcAngle {
+        /// The arc.
+        arc: ArcId,
+        /// Angle in radians (`0 < value < 2π`).
+        value: f64,
+    },
     /// A point is locked at a given position.
     Fixed {
         /// The point.
@@ -200,6 +215,8 @@ impl Constraint {
             Constraint::Angle { .. } => "angle",
             Constraint::Radius { .. } => "radius",
             Constraint::Diameter { .. } => "diameter",
+            Constraint::Inclination { .. } => "inclination",
+            Constraint::ArcAngle { .. } => "arc-angle",
             Constraint::Fixed { .. } => "fixed",
         }
     }
@@ -213,7 +230,9 @@ impl Constraint {
             | Constraint::VerticalDistance { value, .. }
             | Constraint::Angle { value, .. }
             | Constraint::Radius { value, .. }
-            | Constraint::Diameter { value, .. } => Some(value),
+            | Constraint::Diameter { value, .. }
+            | Constraint::Inclination { value, .. }
+            | Constraint::ArcAngle { value, .. } => Some(value),
             _ => None,
         }
     }
@@ -227,7 +246,9 @@ impl Constraint {
             | Constraint::VerticalDistance { value, .. }
             | Constraint::Angle { value, .. }
             | Constraint::Radius { value, .. }
-            | Constraint::Diameter { value, .. } => Some(value),
+            | Constraint::Diameter { value, .. }
+            | Constraint::Inclination { value, .. }
+            | Constraint::ArcAngle { value, .. } => Some(value),
             _ => None,
         }
     }
@@ -257,7 +278,17 @@ impl Constraint {
                 vec![circle.entity()]
             }
             Constraint::Fixed { point, .. } => vec![point.0],
+            Constraint::Inclination { line, .. } => vec![line.0],
+            Constraint::ArcAngle { arc, .. } => vec![arc.0],
         }
+    }
+
+    /// `true` for angular dimensions (value in radians).
+    pub fn is_angular(&self) -> bool {
+        matches!(
+            self,
+            Constraint::Angle { .. } | Constraint::Inclination { .. } | Constraint::ArcAngle { .. }
+        )
     }
 
     /// Number of scalar equations this constraint contributes.

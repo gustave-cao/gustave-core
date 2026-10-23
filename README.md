@@ -27,7 +27,7 @@ CLI et serveur MCP.
 | `gustave-storage` | Conteneur SQLite des fichiers `.gustave` : sauvegarde atomique ou incrémentale mesurée, migrations de schéma, chargement robuste (fuzzing) |
 | `gustave-vcs` | Dossier `.gustaveproj` lisible, diff sémantique, fusion à trois voies, JSON Schema des fichiers texte |
 | `gustave-api` | Registre d'opérations : schémas, risques, politique, aperçu à blanc, audit, `core.*` dont **`core.batch`**, liste uniforme des objets créés, **portée du projet** (`ProjectScope` : chemins et identifiants confinés au projet de la session, refus typés audités, ADR-0016) |
-| `gustave-features` | Fonctions intégrées (esquisses) et leurs opérations, dont `sketch.draw` / `sketch.drag_point` (outils à la souris) |
+| `gustave-features` | Fonctions intégrées (esquisses) et leurs opérations, dont `sketch.draw` (avec cotes tapées) / `sketch.drag_point` (outils à la souris), cotation intelligente `sketch.dimension` (inférence du type, refus d'une cote sur-contraignante ou cote de référence `driven`), `sketch.dimension.place`, `sketch.set_driven`, contraintes d'une sélection `sketch.constrain`, suppression multiple `sketch.delete` |
 | `gustave-cli` | Binaire `gustave` (et base des CLI d'applications) |
 | `gustave-mcp` | Serveur MCP généré depuis le registre, confiné au projet servi (ressources `gustave://doc/{id}/…` du seul document de la session) |
 | `gustave-testkit` | Outils de test : comparaison géométrique tolérante (points, courbes, polylignes, maillages), snapshots textuels maison, constructeurs de documents déterministes |
