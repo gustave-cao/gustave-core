@@ -645,3 +645,103 @@ fn malformed_deserialized_sketch_does_not_panic() {
     let _ = bad.analyze();
     let _ = bad.constraint_residuals();
 }
+
+#[test]
+fn inclination_and_arc_angle_drive_the_geometry() {
+    let mut s = Sketch::new();
+    let line = s.add_line_xy(p(0.0, 0.0), p(10.0, 1.0));
+    let (a, b) = s.line_points(line).unwrap();
+    s.add_constraint(C::Fixed {
+        point: a,
+        at: p(0.0, 0.0),
+    })
+    .unwrap();
+    s.add_constraint(C::Distance { a, b, value: 10.0 }).unwrap();
+    s.add_constraint(C::Inclination {
+        line,
+        value: 30f64.to_radians(),
+    })
+    .unwrap();
+    let r = s.solve();
+    assert_eq!(r.status, SketchStatus::FullyConstrained, "{r:?}");
+    let q = s.point(b).unwrap();
+    assert!(
+        close(q, p(10.0 * 30f64.to_radians().cos(), 5.0), 1e-7),
+        "{q:?}"
+    );
+
+    // Arc sweep: 90° → 120°, start fixed.
+    let mut s = Sketch::new();
+    let (c, st, en) = (
+        s.add_point(p(0.0, 0.0)),
+        s.add_point(p(10.0, 0.0)),
+        s.add_point(p(0.0, 10.0)),
+    );
+    let arc = s.add_arc(c, st, en).unwrap();
+    s.add_constraint(C::Fixed {
+        point: c,
+        at: p(0.0, 0.0),
+    })
+    .unwrap();
+    s.add_constraint(C::Fixed {
+        point: st,
+        at: p(10.0, 0.0),
+    })
+    .unwrap();
+    let id = s
+        .add_constraint(C::ArcAngle {
+            arc,
+            value: FRAC_PI_2,
+        })
+        .unwrap();
+    assert_eq!(s.solve().status, SketchStatus::FullyConstrained);
+    s.set_dimension(id, 120f64.to_radians()).unwrap();
+    assert!(s.solve().converged);
+    let g = s.arc(arc).unwrap();
+    assert!((g.sweep - 120f64.to_radians()).abs() < 1e-8, "{g:?}");
+    assert!(
+        s.add_constraint(C::ArcAngle { arc, value: 0.0 }).is_err(),
+        "zero sweep refused"
+    );
+}
+
+#[test]
+fn driven_dimensions_follow_the_geometry_and_never_over_constrain() {
+    let mut s = Sketch::new();
+    let (_, l) = rectangle(&mut s, 40.0, 20.0);
+    assert_eq!(s.solve().status, SketchStatus::FullyConstrained);
+    // A reference length on the top side: no extra equation, value measured.
+    let (ta, tb) = s.line_points(l[2]).unwrap();
+    let r = s
+        .add_constraint(C::Distance {
+            a: ta,
+            b: tb,
+            value: 1.0,
+        })
+        .unwrap();
+    s.set_driven(r, true).unwrap();
+    assert!(s.is_driven(r));
+    let report = s.solve();
+    assert_eq!(report.status, SketchStatus::FullyConstrained, "{report:?}");
+    assert!((s.constraint(r).unwrap().value().unwrap() - 40.0).abs() < 1e-9);
+    assert!((s.measure(s.constraint(r).unwrap()).unwrap() - 40.0).abs() < 1e-9);
+    // Serialization keeps the driven list; a sketch without one serializes as before.
+    let json = serde_json::to_value(&s).unwrap();
+    assert!(json.get("driven").is_some());
+    let back: Sketch = serde_json::from_value(json).unwrap();
+    assert!(back.is_driven(r));
+    let plain = serde_json::to_value(Sketch::new()).unwrap();
+    assert!(plain.get("driven").is_none());
+    // Driving again: now redundant (over-constrained); removing it clears the flag.
+    s.set_driven(r, false).unwrap();
+    assert!(matches!(
+        s.solve().status,
+        SketchStatus::OverConstrained { .. }
+    ));
+    s.remove_constraint(r).unwrap();
+    assert!(s.driven().is_empty());
+    assert!(
+        s.set_driven(ConstraintId(0), true).is_err(),
+        "not a dimension"
+    );
+}

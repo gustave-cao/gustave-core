@@ -35,6 +35,10 @@ pub struct Sketch {
     pub(crate) fixed: Vec<bool>,
     pub(crate) entities: Vec<Option<Entity>>,
     pub(crate) constraints: Vec<Option<Constraint>>,
+    /// Driven (reference) dimensions: kept in `constraints` for stable ids and display,
+    /// left out of the equations, their value follows the geometry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) driven: Vec<ConstraintId>,
 }
 
 fn check_finite(v: f64) -> Result<f64, SketchError> {
@@ -217,6 +221,7 @@ impl Sketch {
             }
         }
         self.entities[id.0 as usize] = None;
+        self.driven.retain(|d| !removed.contains(d));
         Ok(removed)
     }
 
@@ -369,10 +374,141 @@ impl Sketch {
 
     /// Removes a constraint.
     pub fn remove_constraint(&mut self, id: ConstraintId) -> Result<Constraint, SketchError> {
-        self.constraints
+        let c = self
+            .constraints
             .get_mut(id.0 as usize)
             .and_then(Option::take)
-            .ok_or(SketchError::UnknownConstraint(id))
+            .ok_or(SketchError::UnknownConstraint(id))?;
+        self.driven.retain(|d| *d != id);
+        Ok(c)
+    }
+
+    /// `true` if `id` is a driven (reference) dimension.
+    pub fn is_driven(&self, id: ConstraintId) -> bool {
+        self.driven.contains(&id)
+    }
+
+    /// Driven (reference) dimensions, in increasing id order.
+    pub fn driven(&self) -> &[ConstraintId] {
+        &self.driven
+    }
+
+    /// Makes a dimension driven (reference: measured, never solved for) or driving.
+    ///
+    /// A driven dimension takes the current measured value at once; a driving one keeps
+    /// its last value (solve to apply it).
+    pub fn set_driven(&mut self, id: ConstraintId, driven: bool) -> Result<(), SketchError> {
+        let c = self
+            .constraint(id)
+            .ok_or(SketchError::UnknownConstraint(id))?;
+        c.value().ok_or(SketchError::NotADimension(id))?;
+        if driven {
+            if !self.driven.contains(&id) {
+                self.driven.push(id);
+                self.driven.sort_unstable();
+            }
+            self.refresh_driven();
+        } else {
+            self.driven.retain(|d| *d != id);
+        }
+        Ok(())
+    }
+
+    /// Measures the current value of a dimensional constraint on the geometry (whatever its
+    /// stored value): mm for lengths, radians for angles. `None` for non-dimensions or
+    /// invalid references.
+    pub fn measure(&self, c: &Constraint) -> Option<f64> {
+        use Constraint as C;
+        let pt = |p: PointId| self.point(p).ok();
+        let dir = |l: LineId| self.line(l).ok().map(|(a, b)| b - a);
+        let wrap_pi = |a: f64| a.rem_euclid(std::f64::consts::PI);
+        Some(match *c {
+            C::Distance { a, b, .. } => pt(a)?.distance(pt(b)?),
+            C::HorizontalDistance { a, b, .. } => pt(b)?.x - pt(a)?.x,
+            C::VerticalDistance { a, b, .. } => pt(b)?.y - pt(a)?.y,
+            C::PointLineDistance { point, line, .. } => {
+                let p = pt(point)?;
+                let (a, b) = self.line(line).ok()?;
+                let d = b - a;
+                let l = d.length();
+                if l < 1e-12 {
+                    p.distance(a)
+                } else {
+                    (d.x * (p.y - a.y) - d.y * (p.x - a.x)).abs() / l
+                }
+            }
+            C::Angle { a, b, .. } => {
+                let (u, w) = (dir(a)?, dir(b)?);
+                wrap_pi((u.x * w.y - u.y * w.x).atan2(u.x * w.x + u.y * w.y))
+            }
+            C::Inclination { line, .. } => {
+                let u = dir(line)?;
+                wrap_pi(u.y.atan2(u.x))
+            }
+            C::ArcAngle { arc, .. } => self.arc(arc).ok()?.sweep,
+            C::Radius { circle, .. } => self.radius(circle).ok()?,
+            C::Diameter { circle, .. } => 2.0 * self.radius(circle).ok()?,
+            _ => return None,
+        })
+    }
+
+    /// Anchor of a dimension annotation: the point its placement offset is measured
+    /// from (midpoint of the measured points, foot of a point-line distance, vertex of an
+    /// angle, start of an inclined line, centre of a circle or arc).
+    pub fn dimension_anchor(&self, c: &Constraint) -> Option<Point2> {
+        use Constraint as C;
+        let pt = |p: PointId| self.point(p).ok();
+        Some(match *c {
+            C::Distance { a, b, .. }
+            | C::HorizontalDistance { a, b, .. }
+            | C::VerticalDistance { a, b, .. } => pt(a)?.midpoint(pt(b)?),
+            C::PointLineDistance { point, line, .. } => {
+                let p = pt(point)?;
+                let (a, b) = self.line(line).ok()?;
+                let d = b - a;
+                let l2 = d.length_squared();
+                let foot = if l2 < 1e-24 {
+                    a
+                } else {
+                    a + d * ((p - a).dot(d) / l2)
+                };
+                p.midpoint(foot)
+            }
+            C::Angle { a, b, .. } => {
+                let (p1, q1) = self.line(a).ok()?;
+                let (p2, q2) = self.line(b).ok()?;
+                let (u, w) = (q1 - p1, q2 - p2);
+                let den = u.x * w.y - u.y * w.x;
+                if den.abs() < 1e-12 * (u.length() * w.length()).max(1e-300) {
+                    p1.midpoint(q1).midpoint(p2.midpoint(q2))
+                } else {
+                    let t = ((p2.x - p1.x) * w.y - (p2.y - p1.y) * w.x) / den;
+                    p1 + u * t
+                }
+            }
+            C::Inclination { line, .. } => self.line(line).ok()?.0,
+            C::ArcAngle { arc, .. } => self.arc(arc).ok()?.center,
+            C::Radius { circle, .. } | C::Diameter { circle, .. } => match circle {
+                CircularId::Circle(id) => self.circle(id).ok()?.0,
+                CircularId::Arc(id) => self.arc(id).ok()?.center,
+            },
+            _ => return None,
+        })
+    }
+
+    /// Sets the value of every driven dimension to its measurement.
+    pub(crate) fn refresh_driven(&mut self) {
+        for i in 0..self.driven.len() {
+            let id = self.driven[i];
+            let Some(mut c) = self.constraint(id).cloned() else {
+                continue;
+            };
+            let Some(m) = self.measure(&c) else { continue };
+            if let Some(v) = c.value_mut() {
+                *v = m;
+            }
+            self.constraints[id.0 as usize] = Some(c);
+        }
     }
 
     /// Changes the value of a dimensional constraint (no solving).
@@ -460,6 +596,16 @@ impl Sketch {
                 check_finite(at.x)?;
                 check_finite(at.y)?;
             }
+            C::Inclination { line, value } => {
+                self.line_points(line)?;
+                check_finite(value)?;
+            }
+            C::ArcAngle { arc, value } => {
+                self.arc_points(arc)?;
+                if !(value.is_finite() && value > 0.0 && value < std::f64::consts::TAU) {
+                    return Err(SketchError::InvalidValue(value));
+                }
+            }
         }
         Ok(())
     }
@@ -480,6 +626,12 @@ impl Sketch {
                 (bad, bad)
             }
         }
+    }
+
+    fn arc_pp(&self, a: ArcId) -> ((ParamId, ParamId), (ParamId, ParamId), (ParamId, ParamId)) {
+        let bad = PointId(EntityId(u32::MAX));
+        let (c, s, e) = self.arc_points(a).unwrap_or((bad, bad, bad));
+        (self.pp(c), self.pp(s), self.pp(e))
     }
 
     /// Center slot and radius expression for a circular entity.
@@ -536,13 +688,16 @@ impl Sketch {
         }
         let joined: HashSet<(EntityId, EntityId)> = self
             .constraints()
+            .filter(|(id, _)| !self.driven.contains(id))
             .filter_map(|(_, c)| match *c {
                 Constraint::Coincident { a, b } => Some((a.0.min(b.0), a.0.max(b.0))),
                 _ => None,
             })
             .collect();
         for (id, c) in self.constraints() {
-            self.lower(id, c, &joined, &mut out);
+            if !self.driven.contains(&id) {
+                self.lower(id, c, &joined, &mut out);
+            }
         }
         out.retain(|e| e.params.iter().all(|p| (p.0 as usize) < self.params.len()));
         out
@@ -781,6 +936,30 @@ impl Sketch {
                         b1,
                         a2,
                         b2,
+                        cos,
+                        sin,
+                    },
+                );
+            }
+            C::Inclination { line, value } => {
+                let mut sb = SlotBuilder::default();
+                let (p, q) = self.line_pp(line);
+                let (a, b) = (sb.point(p), sb.point(q));
+                let (sin, cos) = value.sin_cos();
+                push(sb, EqKind::Incline { a, b, cos, sin });
+            }
+            C::ArcAngle { arc, value } => {
+                let mut sb = SlotBuilder::default();
+                let (center, start, end) = self.arc_pp(arc);
+                let (c, s, e) = (sb.point(center), sb.point(start), sb.point(end));
+                let (sin, cos) = value.sin_cos();
+                push(
+                    sb,
+                    EqKind::LineAngle {
+                        a1: c,
+                        b1: s,
+                        a2: c,
+                        b2: e,
                         cos,
                         sin,
                     },

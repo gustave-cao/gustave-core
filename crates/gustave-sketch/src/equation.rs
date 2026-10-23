@@ -221,6 +221,8 @@ pub(crate) enum EqKind {
         cos: f64,
         sin: f64,
     },
+    /// `sin(angle(x, d) - angle)` with `d = b - a` (inclination of a line).
+    Incline { a: Pt, b: Pt, cos: f64, sin: f64 },
     /// `(q - p) · (b - a) / |b - a|` (segment `pq` perpendicular to the axis).
     SymPerp { p: Pt, q: Pt, a: Pt, b: Pt },
     /// Signed distance from the midpoint of `pq` to the axis `(a, b)`.
@@ -394,6 +396,12 @@ impl EqKind {
                 let cross = ux * wy - uy * wx;
                 let dot = ux * wx + uy * wy;
                 (cross * cos - dot * sin) / (safe_len(ux, uy) * safe_len(wx, wy))
+            }
+            EqKind::Incline { a, b, cos, sin } => {
+                let (ax, ay) = pt(v, a);
+                let (bx, by) = pt(v, b);
+                let (ux, uy) = (bx - ax, by - ay);
+                (uy * cos - ux * sin) / safe_len(ux, uy)
             }
             EqKind::SymPerp { p, q, a, b } => {
                 let (px, py) = pt(v, p);
