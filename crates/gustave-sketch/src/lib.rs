@@ -34,6 +34,7 @@ mod ids;
 mod linalg;
 mod sketch;
 mod solver;
+mod suggest;
 
 pub use constraint::Constraint;
 pub use entity::{Entity, EntityKind};
@@ -41,3 +42,4 @@ pub use error::SketchError;
 pub use ids::{ArcId, CircleId, CircularId, ConstraintId, EntityId, LineId, ParamId, PointId};
 pub use sketch::{ArcGeometry, Sketch};
 pub use solver::{Dependency, EntityFreedom, SketchStatus, SolveReport, SolverOptions};
+pub use suggest::{SuggestOptions, Suggestion, SuggestionReason};

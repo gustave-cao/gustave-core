@@ -22,7 +22,7 @@ CLI et serveur MCP.
 | `gustave-units` | Grandeurs dimensionnées, analyse et formatage des unités |
 | `gustave-expr` | Langage d'expressions paramétriques avec unités |
 | `gustave-geom` | Courbes 2D (lignes, arcs dans les deux sens, cercles, polylignes à renflement, NURBS) |
-| `gustave-sketch` | Entités d'esquisse et solveur de contraintes |
+| `gustave-sketch` | Entités d'esquisse et solveur de contraintes (diagnostic des ddl, redondances et conflits, suggestions de contraintes manquantes `Sketch::suggest_constraints`) |
 | `gustave-document` | Graphe d'objets, propriétés typées, transactions (et **transactions groupées** : un pas d'annulation pour plusieurs transactions), annuler/rétablir, recalcul incrémental, **gardes de suppression** (`Feature::before_delete`, crochets d'application), **barre de reprise** persistante, insertion à la barre et réordonnancement vérifié (crochets d'insertion) |
 | `gustave-storage` | Conteneur SQLite des fichiers `.gustave` : sauvegarde atomique ou incrémentale mesurée, migrations de schéma, chargement robuste (fuzzing) |
 | `gustave-vcs` | Dossier `.gustaveproj` lisible, diff sémantique, fusion à trois voies, JSON Schema des fichiers texte |

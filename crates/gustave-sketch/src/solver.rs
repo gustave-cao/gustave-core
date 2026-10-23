@@ -1152,6 +1152,19 @@ impl Sketch {
         copy.run(&eqs, 0, &opts, false)
     }
 
+    /// [`Sketch::analyze`] without the per-entity freedom pass (cheaper; used to rank
+    /// constraint suggestions).
+    pub(crate) fn analyze_dof(&self) -> SolveReport {
+        let mut copy = self.clone();
+        let opts = SolverOptions {
+            max_iterations: 0,
+            compute_freedom: false,
+            ..SolverOptions::default()
+        };
+        let eqs = copy.equations();
+        copy.run(&eqs, 0, &opts, false)
+    }
+
     /// Moves `point` as close as possible to `target` while keeping every constraint
     /// satisfied (the target is a soft, least-squares goal), then solves.
     ///

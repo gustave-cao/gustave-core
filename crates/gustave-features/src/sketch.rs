@@ -429,6 +429,10 @@ struct Status {
     converged: bool,
     entities: Vec<serde_json::Value>,
     constraints: Vec<serde_json::Value>,
+    /// Constraints that would remove the remaining degrees of freedom without moving
+    /// anything (`constraint` is ready for sketch.add_constraint; `reason`, `removes`);
+    /// empty unless under-constrained.
+    suggestions: Vec<serde_json::Value>,
 }
 
 fn entity_ids(((entity, points), created): ((u32, Vec<u32>), Vec<Created>)) -> EntityIds {
@@ -719,7 +723,9 @@ pub fn register_sketch_ops(r: &mut Registry) {
         "sketch.status",
         "Sketch status",
         "Solves the sketch with the current dimension values and returns its status \
-         (fully/under/over-constrained, DOF), entities with solved coordinates and constraints.",
+         (fully/under/over-constrained, DOF), entities with solved coordinates, constraints \
+         and, when under-constrained, suggested constraints (current values: applying them \
+         with sketch.add_constraint moves nothing).",
         Risk::Read,
         vec![("Status", json!({"sketch": "Profile"}))],
         |s, p: SketchParam| {
@@ -767,6 +773,11 @@ pub fn register_sketch_ops(r: &mut Registry) {
                 converged: matches!(out.get("converged"), Some(Value::Bool(true))),
                 entities,
                 constraints,
+                suggestions: solved
+                    .suggest_constraints()
+                    .into_iter()
+                    .filter_map(|x| serde_json::to_value(x).ok())
+                    .collect(),
             })
         },
     ));
@@ -1007,5 +1018,32 @@ mod tests {
             )
             .expect("eval");
         assert_eq!(res.result["value"], "50 mm");
+    }
+
+    #[test]
+    fn status_suggests_missing_constraints() {
+        let r = crate::full_registry();
+        let mut s = crate::session(gustave_document::Document::new("t"), "test");
+        run(&mut s, &r, "sketch.create", json!({"name": "S"}));
+        run(
+            &mut s,
+            &r,
+            "sketch.add_line",
+            json!({"sketch": "S", "start": [0, 0], "end": [10, 0.05]}),
+        );
+        let st = run(&mut s, &r, "sketch.status", json!({"sketch": "S"}));
+        let list = st["suggestions"].as_array().expect("suggestions").clone();
+        assert_eq!(list[0]["reason"], "nearly_horizontal", "{st}");
+        for x in &list {
+            run(
+                &mut s,
+                &r,
+                "sketch.add_constraint",
+                json!({"sketch": "S", "constraint": x["constraint"]}),
+            );
+        }
+        let st = run(&mut s, &r, "sketch.status", json!({"sketch": "S"}));
+        assert_eq!(st["status"], "fully constrained", "{st}");
+        assert!(st["suggestions"].as_array().expect("empty").is_empty());
     }
 }
