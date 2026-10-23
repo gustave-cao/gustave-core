@@ -17,6 +17,7 @@
 mod deletion;
 mod document;
 mod error;
+mod expressions;
 mod feature;
 mod index;
 mod object;
@@ -29,6 +30,10 @@ mod value;
 pub use deletion::{DeleteHook, DeletePlan};
 pub use document::{Document, GroupMark, JournalEntry, JournalMark, Metadata, SCHEMA_VERSION};
 pub use error::DocError;
+pub use expressions::{
+    ExprProblem, ExpressionUse, ProblemKind, describe_dimension, explain_expression, explain_state,
+    inline_references, quantity_literal,
+};
 pub use feature::{EvalContext, Feature, FeatureRegistry, InsertHook, Outputs, ParameterFeature};
 pub use object::{Object, ObjectId, ObjectState};
 pub use recompute::{CancelToken, RecomputeReport};

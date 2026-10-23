@@ -293,6 +293,7 @@ fn tx<R>(
 
 /// Registers the `core.*` operations.
 pub fn register_core(r: &mut Registry) {
+    crate::param_ops::register(r);
     r.register(TypedOp::new(
         "core.document.summary",
         "Summarize the document",

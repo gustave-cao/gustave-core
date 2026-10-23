@@ -14,6 +14,7 @@
 mod batch;
 mod core_ops;
 mod created;
+mod param_ops;
 mod registry;
 mod scope;
 mod session;

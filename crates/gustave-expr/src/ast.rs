@@ -653,6 +653,29 @@ impl Expr {
         Ok(count)
     }
 
+    /// Replaces references by other expressions: `f` is called on every reference path
+    /// and returns its replacement (or `None` to keep it), e.g. a literal holding the
+    /// current value of a parameter about to be deleted.
+    ///
+    /// Returns the number of replaced references. Replacements are printed with the
+    /// parentheses they need (`a * L` with `L` → `x + 1` prints `a * (x + 1)`).
+    pub fn replace_references(&mut self, f: &mut impl FnMut(&Path) -> Option<Expr>) -> usize {
+        if let Expr::Ref(p) = self {
+            return match f(p) {
+                Some(e) => {
+                    *self = e;
+                    1
+                }
+                None => 0,
+            };
+        }
+        let mut count = 0;
+        for c in self.children_mut() {
+            count += c.replace_references(f);
+        }
+        count
+    }
+
     /// Binding power of this node when printed.
     fn print_precedence(&self) -> u8 {
         match self {

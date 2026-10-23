@@ -22,6 +22,20 @@ impl EvalContext<'_> {
         }
         .eval_expr(src)
     }
+
+    /// Same as [`EvalContext::evaluate_in`] with the structured error (kind, span), for
+    /// diagnostics in plain language ([`crate::explain_expression`]).
+    pub fn evaluate_detailed(
+        doc: &Document,
+        src: &str,
+    ) -> Result<Quantity, gustave_expr::ExprError> {
+        let ctx = EvalContext {
+            doc,
+            outputs: &doc.outputs,
+        };
+        let expr = gustave_expr::parse(src)?;
+        Ok(expr.evaluate(&CtxResolver(&ctx))?)
+    }
 }
 
 impl<'a> EvalContext<'a> {

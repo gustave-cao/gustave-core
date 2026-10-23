@@ -141,6 +141,17 @@ fn rename_prefix_rewrites_object_paths() {
 }
 
 #[test]
+fn replace_references_inlines_values() {
+    let mut e = p("a * L + L.value / 2");
+    let n = e.replace_references(&mut |path| (path.segments()[0] == "L").then(|| p("(x + 1)")));
+    assert_eq!(n, 2);
+    assert_eq!(e.to_string(), "a * (x + 1) + (x + 1) / 2");
+    let mut v = p("-L");
+    v.replace_references(&mut |_| Some(p("-12.5 mm")));
+    assert_eq!(p(&v.to_string()), v, "{v}");
+}
+
+#[test]
 fn references_skip_constants_and_functions() {
     let e = p("pi * sin(a) + max(b, b, c.d) + true");
     let refs: Vec<String> = e.references().into_iter().collect();

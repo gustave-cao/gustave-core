@@ -162,6 +162,11 @@ impl DocIndex {
         self.refs.get(&id)
     }
 
+    /// Objects using the head name `name` in an expression (no particular order).
+    pub fn name_users(&self, name: &str) -> impl Iterator<Item = ObjectId> + '_ {
+        self.name_users.get(name).into_iter().flatten().copied()
+    }
+
     /// Objects referencing `id` (whose current name is `name`), in no particular order; may
     /// contain `id` itself.
     pub fn users(&self, id: ObjectId, name: &str) -> impl Iterator<Item = ObjectId> + '_ {
