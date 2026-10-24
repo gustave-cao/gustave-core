@@ -8,8 +8,9 @@
 //!
 //! Outputs: `status` (English text), `status_code` (stable: `fully_constrained`,
 //! `under_constrained`, `over_constrained`; decide on it, never on `status`, ADR-0021),
-//! `dof`, `converged`, `max_residual`, `solved` (json) and the evaluated value of every
-//! `dim_<n>`.
+//! `dof`, `converged`, `max_residual`, `solved` (json), `redundant` and `conflicting`
+//! (json arrays of constraint ids, empty unless over-constrained: the interface designates
+//! them, revue doc 19 R-105) and the evaluated value of every `dim_<n>`.
 
 use gustave_api::{Created, OpError, Registry, Risk, Session, TypedOp};
 use gustave_document::{
@@ -151,6 +152,18 @@ impl Feature for SketchFeature {
             "freedom".into(),
             Value::Json(serde_json::to_value(&report.entity_freedom).map_err(|e| e.to_string())?),
         );
+        let (redundant, conflicting) = match &report.status {
+            SketchStatus::OverConstrained {
+                redundant,
+                conflicting,
+            } => (
+                redundant.iter().map(|c| c.0).collect::<Vec<_>>(),
+                conflicting.iter().map(|c| c.0).collect::<Vec<_>>(),
+            ),
+            _ => (Vec::new(), Vec::new()),
+        };
+        out.insert("redundant".into(), Value::Json(json!(redundant)));
+        out.insert("conflicting".into(), Value::Json(json!(conflicting)));
         out.extend(dims);
         // Cotes de référence (pilotées) : valeur mesurée, lisible dans les expressions.
         for id in sketch.driven() {
@@ -1170,6 +1183,44 @@ mod tests {
         assert!(res.dry_run && !res.changes.is_empty());
         assert_ne!(doc, before);
         assert_eq!(s.doc, before);
+    }
+
+    // Revue doc 19, R-105 : les contraintes redondantes sont publiées par l'objet.
+    #[test]
+    fn redundant_constraints_are_published() {
+        let r = crate::full_registry();
+        let mut s = crate::session(gustave_document::Document::new("t"), "test");
+        run(&mut s, &r, "sketch.create", json!({"name": "S"}));
+        let a = run(
+            &mut s,
+            &r,
+            "sketch.draw",
+            json!({"sketch": "S", "shape": {"line": {"start": [0, 0], "end": [10, 0]}}, "horizontal": true}),
+        );
+        let b = run(
+            &mut s,
+            &r,
+            "sketch.draw",
+            json!({"sketch": "S", "shape": {"line": {"start": [0, 5], "end": [10, 5]}}, "horizontal": true}),
+        );
+        let id = s.doc.by_name("S").expect("S").id;
+        let out = |s: &Session, k: &str| match s.doc.outputs(id).and_then(|o| o.get(k)) {
+            Some(Value::Json(j)) => j.clone(),
+            other => panic!("{k}: {other:?}"),
+        };
+        assert_eq!(out(&s, "redundant"), json!([]));
+        run(
+            &mut s,
+            &r,
+            "sketch.constrain",
+            json!({"sketch": "S", "kind": "parallel", "entities": [a["entities"][0], b["entities"][0]]}),
+        );
+        let redundant = out(&s, "redundant");
+        assert!(
+            !redundant.as_array().expect("ids").is_empty(),
+            "{redundant}"
+        );
+        assert_eq!(out(&s, "conflicting"), json!([]));
     }
 
     #[test]
