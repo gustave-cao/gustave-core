@@ -3,8 +3,8 @@
 //!
 //! Conception (français) :
 //! - **Ajuster** retire le morceau d'une ligne, d'un cercle ou d'un arc compris entre les
-//!   deux intersections (avec les autres courbes de l'esquisse, références externes
-//!   comprises) qui encadrent le point cliqué. Sans intersection, l'entité entière part.
+//!   deux intersections (avec les autres courbes de l'esquisse, arêtes projetées
+//!   comprises, mais pas les axes : R-1112) qui encadrent le point cliqué. Sans intersection, l'entité entière part.
 //!   L'entité garde son identifiant et ses contraintes (une ligne horizontale le reste,
 //!   un cercle coté au Ø devient un arc coté au Ø) ; chaque extrémité créée par la coupe
 //!   est contrainte sur la courbe qui coupe (`PointOnLine` / `PointOnCircle`). Couper au
@@ -212,11 +212,14 @@ fn support_hits(a: Support, b: Support) -> Vec<Point2> {
 }
 
 /// Cut points on `target`: intersections with every other curve, with their parameter
-/// on `target` and the cutting entity, sorted by parameter.
-fn cuts(s: &Sketch, target: EntityId, curve: &Curve) -> Vec<(f64, Point2, EntityId)> {
+/// on `target` and the cutting entity, sorted by parameter. The sketch axes (unbounded
+/// references) count only when `axes` is set: they never limit a trim, as in the
+/// usual modellers (revue doc 19, vague de contrôle, R-1112), but a line may be extended
+/// up to them.
+fn cuts(s: &Sketch, target: EntityId, curve: &Curve, axes: bool) -> Vec<(f64, Point2, EntityId)> {
     let mut out = Vec::new();
-    for (id, _) in s.entities() {
-        if id == target {
+    for (id, e) in s.entities() {
+        if id == target || (!axes && e.is_unbounded()) {
             continue;
         }
         let Some(other) = Curve::of(s, id) else {
@@ -312,7 +315,7 @@ fn trim_sketch(
     }
     let curve = Curve::of(s, id)
         .ok_or_else(|| OpError::invalid(op, "only lines, circles and arcs can be trimmed"))?;
-    let cuts = cuts(s, id, &curve);
+    let cuts = cuts(s, id, &curve, false);
     let mut res = TrimResult::default();
     let mut removed = Vec::new();
     let add =
@@ -473,7 +476,7 @@ fn extend_sketch(
         b,
         unbounded: true,
     };
-    let candidates = cuts(s, id, &line);
+    let candidates = cuts(s, id, &line, true);
     // Première intersection au-delà de l'extrémité choisie.
     let hit = if at_end {
         candidates.iter().find(|(t, _, _)| *t > 1.0 + 1e-9)
@@ -549,7 +552,8 @@ pub fn register_trim_ops(r: &mut Registry) {
         "sketch.trim",
         "Trim a sketch curve",
         "Removes the piece of a line, circle or arc between the two intersections (with the \
-         other curves, reference geometry included) around the point `at`; without \
+         other curves, projected edges included, the sketch axes excepted) around the \
+         point `at`; without \
          intersection the whole entity is removed. The entity keeps its id and constraints; \
          every new end point is constrained on the cutting curve. Cutting in the middle of \
          a line or an arc splits it in two (`split`). One undo step.",
@@ -610,6 +614,49 @@ mod tests {
     fn run(r: &Registry, s: &mut Session, op: &str, p: serde_json::Value) -> TrimResult {
         let res = r.execute(s, op, p, ExecOptions::default()).expect(op);
         serde_json::from_value(res.result).expect("result")
+    }
+
+    /// Revue doc 19, vague de contrôle, R-1112 : les axes de l'esquisse ne limitent pas
+    /// l'ajustement (constat ESQ2-4 : un moignon de 0,65 mm restait au-delà de l'axe Y),
+    /// mais une ligne se prolonge jusqu'à eux.
+    #[test]
+    fn axes_do_not_limit_a_trim_but_stop_an_extension() {
+        let r = crate::full_registry();
+        let mut s = crate::session(Document::new("t"), "test");
+        let mut sk = Sketch::new();
+        sk.ensure_origin_and_axes();
+        let l = sk.add_line_xy(Point2::new(-5.0, 1.0), Point2::new(0.65, 1.0));
+        sk.add_line_xy(Point2::new(-2.1, -1.0), Point2::new(-2.1, 3.0));
+        let short = sk.add_line_xy(Point2::new(-8.0, 5.0), Point2::new(-6.0, 5.0));
+        let mut o = gustave_document::Object::new("sketch.sketch", "S");
+        o.props.insert(
+            "sketch".into(),
+            gustave_document::Value::Json(serde_json::to_value(&sk).expect("json")),
+        );
+        s.doc.transact("add", "test", |t| t.add(o)).expect("add");
+        let t = run(
+            &r,
+            &mut s,
+            "sketch.trim",
+            json!({"sketch": "S", "entity": l.0.0, "at": [0.0, 1.0]}),
+        );
+        assert!(t.split.is_none() && !t.removed, "{t:?}");
+        let sk = sketch_of(&s.doc, "S").expect("sketch");
+        let (a, b) = sk.line(l).expect("line");
+        assert!(
+            a.distance(Point2::new(-5.0, 1.0)) < 1e-6 && b.distance(Point2::new(-2.1, 1.0)) < 1e-6,
+            "the whole right part goes, up to the vertical: {a:?} {b:?}"
+        );
+        // Prolonger vers la droite : jusqu'à l'axe Y (x = 0).
+        run(
+            &r,
+            &mut s,
+            "sketch.extend",
+            json!({"sketch": "S", "entity": short.0.0, "at": [-6.2, 5.0]}),
+        );
+        let sk = sketch_of(&s.doc, "S").expect("sketch");
+        let (_, b) = sk.line(short).expect("line");
+        assert!(b.distance(Point2::new(0.0, 5.0)) < 1e-6, "{b:?}");
     }
 
     /// Revue doc 19, R-109 : ajuster une ligne coupée par deux autres (coupe au milieu,
