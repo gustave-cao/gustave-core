@@ -879,10 +879,7 @@ fn with_value(c: Constraint, v: f64) -> Constraint {
                 1.0
             },
         },
-        Constraint::ArcLength { arc, .. } => Constraint::ArcLength {
-            arc,
-            value: pos(v),
-        },
+        Constraint::ArcLength { arc, .. } => Constraint::ArcLength { arc, value: pos(v) },
         other => other,
     }
 }
@@ -890,11 +887,7 @@ fn with_value(c: Constraint, v: f64) -> Constraint {
 /// `dimpos_<n>` of the typed dimensions of a drawn shape (solved geometry `sketch`):
 /// widths below the shape, heights at its right, lengths beside the line, at a gap
 /// proportional to the shape (revue doc 19, R-118).
-fn typed_placements(
-    sketch: &Sketch,
-    out: &DrawResult,
-    gap: Option<f64>,
-) -> Vec<(String, Value)> {
+fn typed_placements(sketch: &Sketch, out: &DrawResult, gap: Option<f64>) -> Vec<(String, Value)> {
     let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
     let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
     for id in &out.entities {

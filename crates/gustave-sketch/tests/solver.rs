@@ -763,7 +763,10 @@ fn arc_length_drives_the_sweep_and_the_radius() {
     s.add_constraint(C::ArcLength { arc, value: 30.0 }).unwrap();
     assert!(s.solve().converged);
     let g = s.arc(arc).unwrap();
-    assert!((g.radius - 60.0 / std::f64::consts::PI).abs() < 1e-7, "{g:?}");
+    assert!(
+        (g.radius - 60.0 / std::f64::consts::PI).abs() < 1e-7,
+        "{g:?}"
+    );
 }
 
 #[test]

@@ -540,7 +540,12 @@ impl EqKind {
                 let (mx, my) = ((px + qx) * 0.5, (py + qy) * 0.5);
                 (dx * (my - ay) - dy * (mx - ax)) / safe_len(dx, dy)
             }
-            EqKind::ArcLen { center, start, end, c } => {
+            EqKind::ArcLen {
+                center,
+                start,
+                end,
+                c,
+            } => {
                 let (cx, cy) = pt(v, center);
                 let (sx, sy) = pt(v, start);
                 let (ex, ey) = pt(v, end);
