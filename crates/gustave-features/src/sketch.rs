@@ -203,8 +203,17 @@ pub(crate) fn solve_checked(
     object: &Object,
     eval: impl FnMut(&Value) -> Result<Value, String>,
 ) -> Result<(SolveReport, Vec<(String, Value)>), Fault> {
+    let base = sketch.clone();
     let dims = apply_dimensions(sketch, object, eval)?;
-    let report = sketch.solve();
+    let mut report = sketch.solve();
+    if failed(&report) {
+        // Grand changement de cote (revue R-802) : suivre la cote par paliers depuis la
+        // géométrie enregistrée plutôt que de sauter d'un coup à la valeur visée.
+        if let Some((solved, r)) = continuation(&base, sketch) {
+            *sketch = solved;
+            report = r;
+        }
+    }
     if let SketchStatus::OverConstrained {
         conflicting,
         redundant,
@@ -232,6 +241,78 @@ pub(crate) fn solve_checked(
         .with("max_residual", report.max_residual));
     }
     Ok((report, dims))
+}
+
+/// `true` when a solve is unusable: conflicting constraints or no convergence.
+fn failed(r: &SolveReport) -> bool {
+    let conflict = matches!(&r.status, SketchStatus::OverConstrained { conflicting, .. }
+        if !conflicting.is_empty());
+    conflict || !r.converged
+}
+
+/// Largest ratio between two successive values of a dimension during a continuation.
+const STEP_RATIO: f64 = 2.0;
+/// Most steps of a continuation.
+const MAX_STEPS: usize = 64;
+
+/// Continuation for a large dimension change (review R-802): starting from the stored
+/// geometry `base`, every driving dimension of `target` that differs from its value
+/// measured on `base` moves towards its target in steps (geometric when both values are
+/// positive, at most [`STEP_RATIO`] apart), each step solved from the previous solution.
+/// The last step sets the exact targets. `None` when nothing differs or a step fails.
+///
+/// Conception (français) : Newton converge depuis une géométrie proche ; passer de 60 à
+/// 15 000 mm d'un coup l'en éloigne trop et le solveur concluait à tort à un conflit de
+/// toutes les contraintes. Le chemin ne sert qu'en cas d'échec de la résolution directe :
+/// une esquisse qui se résout déjà donne exactement le même résultat qu'avant
+/// (déterminisme bit à bit).
+fn continuation(base: &Sketch, target: &Sketch) -> Option<(Sketch, SolveReport)> {
+    let moves: Vec<(ConstraintId, f64, f64)> = target
+        .constraints()
+        .filter(|(id, _)| !target.is_driven(*id))
+        .filter_map(|(id, c)| {
+            let goal = c.value()?;
+            let from = base.measure(base.constraint(id)?)?;
+            (from.is_finite() && (goal - from).abs() > 1e-9 * goal.abs().max(1.0))
+                .then_some((id, from, goal))
+        })
+        .collect();
+    if moves.is_empty() {
+        return None;
+    }
+    let steps = moves
+        .iter()
+        .map(|(_, from, goal)| {
+            if *from > 0.0 && *goal > 0.0 {
+                ((goal / from).ln().abs() / STEP_RATIO.ln()).ceil() as usize
+            } else {
+                4
+            }
+        })
+        .max()
+        .unwrap_or(1)
+        .clamp(2, MAX_STEPS);
+    let mut cur = base.clone();
+    let mut last = None;
+    for k in 1..=steps {
+        let t = k as f64 / steps as f64;
+        for (id, from, goal) in &moves {
+            let v = if k == steps {
+                *goal
+            } else if *from > 0.0 && *goal > 0.0 {
+                from * (goal / from).powf(t)
+            } else {
+                from + (goal - from) * t
+            };
+            cur.set_dimension(*id, v).ok()?;
+        }
+        let r = cur.solve();
+        if failed(&r) {
+            return None;
+        }
+        last = Some(r);
+    }
+    last.map(|r| (cur, r))
 }
 
 /// [`codes::SKETCH_OVER_CONSTRAINED`] fault with the constraint ids as parameters.
