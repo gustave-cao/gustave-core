@@ -39,6 +39,11 @@ pub struct Sketch {
     /// left out of the equations, their value follows the geometry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) driven: Vec<ConstraintId>,
+    /// Oriented angle constraints (`Angle`, `Inclination`) with, for an `Angle`, whether
+    /// the second line points the other way (wanted oriented angle = value + π). Angles
+    /// created before this list existed are solved modulo π, as they always were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) oriented: Vec<(ConstraintId, bool)>,
 }
 
 fn check_finite(v: f64) -> Result<f64, SketchError> {
@@ -222,6 +227,7 @@ impl Sketch {
         }
         self.entities[id.0 as usize] = None;
         self.driven.retain(|d| !removed.contains(d));
+        self.oriented.retain(|(d, _)| !removed.contains(d));
         Ok(removed)
     }
 
@@ -353,10 +359,86 @@ impl Sketch {
     // ----------------------------------------------------------------- constraints
 
     /// Adds a constraint after validating its references and value.
+    ///
+    /// Constraints that would shrink a line to a point (horizontal **and** vertical, the
+    /// two ends of a line made coincident, a line perpendicular to itself) are refused
+    /// with [`SketchError::Degenerate`]. Angle and inclination dimensions are oriented:
+    /// the branch matching the current geometry is remembered, so that the same value
+    /// always gives the same shape.
     pub fn add_constraint(&mut self, c: Constraint) -> Result<ConstraintId, SketchError> {
         self.validate(&c)?;
+        self.check_degenerate(&c)?;
+        let orientation = match c {
+            Constraint::Angle { a, b, value } => {
+                let reversed = match (self.line_direction(a), self.line_direction(b)) {
+                    (Ok(Some(u)), Ok(Some(w))) => {
+                        let theta = (u.x * w.y - u.y * w.x).atan2(u.x * w.x + u.y * w.y);
+                        (theta - value).cos() < 0.0
+                    }
+                    _ => false,
+                };
+                Some(reversed)
+            }
+            Constraint::Inclination { .. } => Some(false),
+            _ => None,
+        };
         self.constraints.push(Some(c));
-        Ok(ConstraintId((self.constraints.len() - 1) as u32))
+        let id = ConstraintId((self.constraints.len() - 1) as u32);
+        if let Some(r) = orientation {
+            self.oriented.push((id, r));
+        }
+        Ok(id)
+    }
+
+    /// For an oriented angle constraint, whether its second line is reversed (`None`:
+    /// not oriented — legacy angle solved modulo π — or not an angle).
+    pub fn angle_orientation(&self, id: ConstraintId) -> Option<bool> {
+        self.oriented
+            .iter()
+            .find(|(c, _)| *c == id)
+            .map(|(_, r)| *r)
+    }
+
+    /// Refuses a constraint that would shrink a line to a point.
+    fn check_degenerate(&self, c: &Constraint) -> Result<(), SketchError> {
+        use Constraint as C;
+        let has = |want: &dyn Fn(&Constraint) -> bool| {
+            self.constraints()
+                .any(|(id, x)| !self.driven.contains(&id) && want(x))
+        };
+        match *c {
+            C::Horizontal { line }
+                if has(&|x| matches!(x, C::Vertical { line: l } if *l == line)) =>
+            {
+                Err(SketchError::Degenerate(
+                    "the line is already vertical: horizontal as well would shrink it to a point",
+                ))
+            }
+            C::Vertical { line }
+                if has(&|x| matches!(x, C::Horizontal { line: l } if *l == line)) =>
+            {
+                Err(SketchError::Degenerate(
+                    "the line is already horizontal: vertical as well would shrink it to a point",
+                ))
+            }
+            C::Perpendicular { a, b } if a == b => Err(SketchError::Degenerate(
+                "a line cannot be perpendicular to itself (it would shrink to a point)",
+            )),
+            C::Coincident { a, b } => {
+                let same_line = self.entities().any(|(id, _)| {
+                    self.line_points(LineId(id))
+                        .is_ok_and(|(p, q)| (p == a && q == b) || (p == b && q == a))
+                });
+                if same_line {
+                    Err(SketchError::Degenerate(
+                        "the two ends of a line cannot be coincident (it would shrink to a point)",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Looks up a constraint.
@@ -380,6 +462,7 @@ impl Sketch {
             .and_then(Option::take)
             .ok_or(SketchError::UnknownConstraint(id))?;
         self.driven.retain(|d| *d != id);
+        self.oriented.retain(|(d, _)| *d != id);
         Ok(c)
     }
 
@@ -442,8 +525,9 @@ impl Sketch {
                 wrap_pi((u.x * w.y - u.y * w.x).atan2(u.x * w.x + u.y * w.y))
             }
             C::Inclination { line, .. } => {
+                // Inclinaison orientée : direction de la droite (origine → extrémité).
                 let u = dir(line)?;
-                wrap_pi(u.y.atan2(u.x))
+                u.y.atan2(u.x).rem_euclid(std::f64::consts::TAU)
             }
             C::ArcAngle { arc, .. } => self.arc(arc).ok()?.sweep,
             C::Radius { circle, .. } => self.radius(circle).ok()?,
@@ -857,6 +941,7 @@ impl Sketch {
                         b2,
                         cos: 0.0,
                         sin: 1.0,
+                        oriented: false,
                     };
                     push(sb, kind);
                     return;
@@ -880,6 +965,7 @@ impl Sketch {
                         b2: c2,
                         cos: 1.0,
                         sin: 0.0,
+                        oriented: false,
                     };
                     push(sb, kind);
                     return;
@@ -911,6 +997,7 @@ impl Sketch {
                         b2,
                         cos: 1.0,
                         sin: 0.0,
+                        oriented: false,
                     },
                     _ => EqKind::LineAngle {
                         a1,
@@ -919,6 +1006,7 @@ impl Sketch {
                         b2,
                         cos: 0.0,
                         sin: 1.0,
+                        oriented: false,
                     },
                 };
                 push(sb, kind);
@@ -928,7 +1016,12 @@ impl Sketch {
                 let (p1, q1) = self.line_pp(a);
                 let (p2, q2) = self.line_pp(b);
                 let (a1, b1, a2, b2) = (sb.point(p1), sb.point(q1), sb.point(p2), sb.point(q2));
-                let (sin, cos) = value.sin_cos();
+                let orientation = self.angle_orientation(id);
+                let target = match orientation {
+                    Some(true) => value + std::f64::consts::PI,
+                    _ => value,
+                };
+                let (sin, cos) = target.sin_cos();
                 push(
                     sb,
                     EqKind::LineAngle {
@@ -938,6 +1031,7 @@ impl Sketch {
                         b2,
                         cos,
                         sin,
+                        oriented: orientation.is_some(),
                     },
                 );
             }
@@ -946,7 +1040,17 @@ impl Sketch {
                 let (p, q) = self.line_pp(line);
                 let (a, b) = (sb.point(p), sb.point(q));
                 let (sin, cos) = value.sin_cos();
-                push(sb, EqKind::Incline { a, b, cos, sin });
+                let oriented = self.angle_orientation(id).is_some();
+                push(
+                    sb,
+                    EqKind::Incline {
+                        a,
+                        b,
+                        cos,
+                        sin,
+                        oriented,
+                    },
+                );
             }
             C::ArcAngle { arc, value } => {
                 let mut sb = SlotBuilder::default();
@@ -962,6 +1066,7 @@ impl Sketch {
                         b2: e,
                         cos,
                         sin,
+                        oriented: false,
                     },
                 );
             }

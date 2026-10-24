@@ -14,8 +14,22 @@ pub enum DocError {
     #[error("name `{0}` is already used")]
     DuplicateName(String),
     /// Invalid object name.
-    #[error("invalid name `{0}`: use letters, digits and `_`, starting with a letter")]
+    #[error(
+        "invalid name `{0}`: use letters, digits and `_`, starting with a letter, and avoid \
+         the words of the expression language (units such as `mm` or `deg`, `pi`, functions \
+         such as `sin`)"
+    )]
     InvalidName(String),
+    /// A rename could not rewrite a reference to the old name.
+    #[error("cannot rename `{old}` to `{new}`: {reason}")]
+    RenameRefused {
+        /// Old name.
+        old: String,
+        /// New name.
+        new: String,
+        /// Why.
+        reason: String,
+    },
     /// The object is still referenced by others.
     #[error("object `{name}` is used by: {users}")]
     InUse {

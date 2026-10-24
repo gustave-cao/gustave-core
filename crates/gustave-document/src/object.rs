@@ -85,11 +85,31 @@ impl Object {
         self
     }
 
-    /// Returns `true` if `name` is a valid object name (identifier-like).
+    /// Returns `true` if `name` is a valid object name: identifier-like and not
+    /// reserved ([`Object::is_reserved_name`]).
     pub fn is_valid_name(name: &str) -> bool {
         let mut chars = name.chars();
         matches!(chars.next(), Some(c) if c.is_alphabetic())
             && chars.all(|c| c.is_alphanumeric() || c == '_')
             && name.len() <= 128
+            && !Self::is_reserved_name(name)
+    }
+
+    /// Returns `true` if `name` is reserved by the expression language: a keyword or
+    /// constant (`pi`, `and`, `true`…), a function (`sin`, `sqrt`, `min`…) or a length or
+    /// angle unit (`mm`, `in`, `deg`, `rad`…).
+    pub fn is_reserved_name(name: &str) -> bool {
+        // Conception : un nom d'objet est utilisable dans les expressions (`h + 1 mm`) ;
+        // `pi` y serait masqué par la constante, `sin` par la fonction, et `mm + 1 mm`
+        // serait illisible. On ne réserve que les unités de longueur et d'angle (celles
+        // qu'on tape dans une cote) : `h`, `L`, `t` ou `N` restent des noms courants de
+        // paramètres et l'analyseur ne lit une unité qu'après un nombre.
+        const UNIT_WORDS: &[&str] = &[
+            "nm", "µm", "um", "mm", "cm", "dm", "m", "km", "in", "ft", "yd", "mil", "thou", "rad",
+            "mrad", "deg", "arcmin", "arcsec", "grad", "gon", "rev", "turn",
+        ];
+        gustave_expr::is_reserved(name)
+            || gustave_expr::Function::from_name(name).is_some()
+            || UNIT_WORDS.contains(&name)
     }
 }

@@ -37,6 +37,9 @@ pub enum SketchError {
     /// A dimensional value is out of range (negative distance, non-positive radius...).
     #[error("invalid dimension value {0}")]
     InvalidValue(f64),
+    /// The constraint would shrink a line to a point.
+    #[error("{0}")]
+    Degenerate(&'static str),
     /// A coordinate or value is NaN or infinite.
     #[error("non-finite value")]
     NonFinite,

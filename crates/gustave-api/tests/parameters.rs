@@ -176,6 +176,45 @@ fn rename_rewrites_every_expression_in_one_step() {
     assert!(e.contains("already used"), "{e}");
 }
 
+// R-012 : les mots du langage d'expression (unités, constantes, fonctions) sont refusés
+// comme noms ; rien n'est modifié.
+#[test]
+fn reserved_names_are_refused_and_nothing_changes() {
+    let r = default_registry();
+    let mut s = session();
+    setup(&r, &mut s);
+    let n = s.doc.undo_labels().len();
+    for bad in ["pi", "mm", "in", "deg", "sin", "true"] {
+        let e = fails(
+            &r,
+            &mut s,
+            "core.parameter.rename",
+            json!({"name": "L", "new_name": bad}),
+        );
+        assert!(e.contains("invalid name"), "{bad}: {e}");
+        let e = fails(
+            &r,
+            &mut s,
+            "core.parameter.set",
+            json!({"name": bad, "value": "5 mm"}),
+        );
+        assert!(e.contains("invalid name"), "{bad}: {e}");
+        let e = fails(
+            &r,
+            &mut s,
+            "core.object.rename",
+            json!({"object": "Box1", "name": bad}),
+        );
+        assert!(e.contains("invalid name"), "{bad}: {e}");
+    }
+    assert_eq!(s.doc.undo_labels().len(), n);
+    let half = s.doc.by_name("half").expect("half");
+    assert_eq!(
+        half.props.get("value"),
+        Some(&gustave_document::Value::Expr("L / 2 + 3 mm".into()))
+    );
+}
+
 #[test]
 fn deleting_a_used_parameter_lists_users_or_replaces_by_value() {
     let r = default_registry();

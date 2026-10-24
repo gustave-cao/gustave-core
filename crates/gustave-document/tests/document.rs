@@ -189,6 +189,95 @@ fn invalid_names_rejected() {
 }
 
 #[test]
+fn reserved_names_rejected() {
+    // R-012 : unités de longueur et d'angle, constantes, mots-clés et fonctions.
+    let mut doc = Document::new("test");
+    let h = doc
+        .transact("p", "test", |tx| tx.add(param("h", "20 mm")))
+        .expect("ok");
+    for bad in [
+        "pi", "mm", "in", "deg", "rad", "sin", "sqrt", "and", "true", "m",
+    ] {
+        let r = doc.transact("p", "test", |tx| tx.add(param(bad, "1")));
+        assert!(matches!(r, Err(DocError::InvalidName(_))), "{bad}");
+        let r = doc.transact("rename", "test", |tx| tx.rename(h, bad));
+        assert!(matches!(r, Err(DocError::InvalidName(_))), "{bad}");
+        assert!(doc.by_name("h").is_some());
+    }
+    // Courants dans les tables de paramètres : restent permis.
+    for ok in ["h2", "L", "t", "N", "épaisseur", "pitch"] {
+        doc.transact("p", "test", |tx| tx.add(param(ok, "1")))
+            .unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+}
+
+#[test]
+fn rename_rewrites_sub_element_paths_in_one_undo_step() {
+    // R-005 : les sélections persistantes (`Extrude1/end`) suivent le renommage.
+    let mut doc = Document::new("test");
+    let ex = doc
+        .transact("p", "test", |tx| {
+            let ex = tx.add(Object::new("t.feature", "Extrude1"))?;
+            tx.add(Object::new("t.feature", "Extrude10"))?;
+            tx.add(
+                Object::new("t.fillet", "Fillet1")
+                    .with(
+                        "edges",
+                        Value::Json(serde_json::json!([
+                            {"select": "edge", "id": "Extrude1/end & Extrude1/side[2:5]"},
+                            {"select": "edge", "id": "Extrude10/end & Extrude10/side[0:1]"}
+                        ])),
+                    )
+                    .with("face", Value::Text("Extrude1/start".into()))
+                    .with(
+                        "faces",
+                        Value::List(vec![
+                            Value::Text("Extrude1/side[2:5]".into()),
+                            Value::Text("Extrude1".into()),
+                            Value::Text("MyExtrude1/end".into()),
+                        ]),
+                    )
+                    .with("axis", Value::Text("Extrude1.frame".into())),
+            )?;
+            Ok::<_, DocError>(ex)
+        })
+        .expect("ok");
+    doc.transact("rename", "test", |tx| tx.rename(ex, "Plaque"))
+        .expect("ok");
+    let f = doc.by_name("Fillet1").expect("fillet");
+    assert_eq!(
+        f.props.get("edges"),
+        Some(&Value::Json(serde_json::json!([
+            {"select": "edge", "id": "Plaque/end & Plaque/side[2:5]"},
+            {"select": "edge", "id": "Extrude10/end & Extrude10/side[0:1]"}
+        ])))
+    );
+    assert_eq!(
+        f.props.get("face"),
+        Some(&Value::Text("Plaque/start".into()))
+    );
+    assert_eq!(
+        f.props.get("faces"),
+        Some(&Value::List(vec![
+            Value::Text("Plaque/side[2:5]".into()),
+            Value::Text("Extrude1".into()),
+            Value::Text("MyExtrude1/end".into()),
+        ]))
+    );
+    assert_eq!(
+        f.props.get("axis"),
+        Some(&Value::Text("Plaque.frame".into()))
+    );
+    doc.undo().expect("undo");
+    let f = doc.by_name("Fillet1").expect("fillet");
+    assert_eq!(
+        f.props.get("face"),
+        Some(&Value::Text("Extrude1/start".into()))
+    );
+    assert!(doc.by_name("Extrude1").is_some());
+}
+
+#[test]
 fn generic_objects_evaluate_their_expressions() {
     let mut doc = Document::new("test");
     doc.transact("p", "test", |tx| {

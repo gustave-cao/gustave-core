@@ -212,7 +212,7 @@ pub(crate) enum EqKind {
     },
     /// `|b1 - a1| - |b2 - a2|`.
     EqualLen { a1: Pt, b1: Pt, a2: Pt, b2: Pt },
-    /// `sin(angle(d1, d2) - angle)` with `d = b - a`.
+    /// `sin(angle(d1, d2) - angle)` with `d = b - a`; `oriented`: see [`oriented`].
     LineAngle {
         a1: Pt,
         b1: Pt,
@@ -220,13 +220,39 @@ pub(crate) enum EqKind {
         b2: Pt,
         cos: f64,
         sin: f64,
+        oriented: bool,
     },
-    /// `sin(angle(x, d) - angle)` with `d = b - a` (inclination of a line).
-    Incline { a: Pt, b: Pt, cos: f64, sin: f64 },
+    /// `sin(angle(x, d) - angle)` with `d = b - a` (inclination of a line); `oriented`:
+    /// see [`oriented`].
+    Incline {
+        a: Pt,
+        b: Pt,
+        cos: f64,
+        sin: f64,
+        oriented: bool,
+    },
     /// `(q - p) · (b - a) / |b - a|` (segment `pq` perpendicular to the axis).
     SymPerp { p: Pt, q: Pt, a: Pt, b: Pt },
     /// Signed distance from the midpoint of `pq` to the axis `(a, b)`.
     SymMid { p: Pt, q: Pt, a: Pt, b: Pt },
+}
+
+/// Residual of an **oriented** angle equation from `s = sin(Δ)` and `c = cos(Δ)`, `Δ`
+/// being the gap between the current and the wanted angle.
+///
+/// `sin(Δ)` alone vanishes at `Δ = 0` **and** `Δ = π`: the solver then keeps whichever
+/// branch is closer to the current geometry, so the shape depended on the history of the
+/// values typed (review R-011). This residual equals `sin(Δ)` while `cos(Δ) ≥ 0` and
+/// continues as `±(2 − |sin Δ|)` beyond (C¹ at `|Δ| = π/2`, slope 1 at `Δ = π`): its only
+/// zero is `Δ = 0`.
+pub(crate) fn oriented<T: Real>(s: T, c: T) -> T {
+    if c.val() >= 0.0 {
+        s
+    } else if s.val() >= 0.0 {
+        T::cst(2.0) - s
+    } else {
+        T::cst(-2.0) - s
+    }
 }
 
 /// Origin of an equation, used for diagnostics.
@@ -386,6 +412,7 @@ impl EqKind {
                 b2,
                 cos,
                 sin,
+                oriented: o,
             } => {
                 let (ax, ay) = pt(v, a1);
                 let (bx, by) = pt(v, b1);
@@ -395,13 +422,31 @@ impl EqKind {
                 let (wx, wy) = (dx - cx, dy - cy);
                 let cross = ux * wy - uy * wx;
                 let dot = ux * wx + uy * wy;
-                (cross * cos - dot * sin) / (safe_len(ux, uy) * safe_len(wx, wy))
+                let len = safe_len(ux, uy) * safe_len(wx, wy);
+                let s = (cross * cos - dot * sin) / len;
+                if o {
+                    oriented(s, (dot * cos + cross * sin) / len)
+                } else {
+                    s
+                }
             }
-            EqKind::Incline { a, b, cos, sin } => {
+            EqKind::Incline {
+                a,
+                b,
+                cos,
+                sin,
+                oriented: o,
+            } => {
                 let (ax, ay) = pt(v, a);
                 let (bx, by) = pt(v, b);
                 let (ux, uy) = (bx - ax, by - ay);
-                (uy * cos - ux * sin) / safe_len(ux, uy)
+                let len = safe_len(ux, uy);
+                let s = (uy * cos - ux * sin) / len;
+                if o {
+                    oriented(s, (ux * cos + uy * sin) / len)
+                } else {
+                    s
+                }
             }
             EqKind::SymPerp { p, q, a, b } => {
                 let (px, py) = pt(v, p);

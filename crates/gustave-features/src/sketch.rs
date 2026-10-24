@@ -80,16 +80,31 @@ pub(crate) fn apply_dimensions(
         let q = value
             .as_quantity()
             .ok_or_else(|| format!("{k}: not a quantity"))?;
-        // Dimensionless numbers are accepted as mm / rad.
         if q.dimension() != expected && !q.dimension().is_none() {
             return Err(format!("{k}: expected {expected}, got {}", q.dimension()));
         }
+        // Règle unique (R-010) : un résultat sans unité est en mm pour une longueur et en
+        // **degrés** pour un angle (`90/2`, un paramètre `a = 45`), jamais en radians.
+        let base = if q.dimension().is_none() && expected == Dimension::ANGLE {
+            q.base_value().to_radians()
+        } else {
+            q.base_value()
+        };
+        // Angle entre deux droites : 0 < a < 180° (R-011). 0° et 180° sont des
+        // parallélismes ; au-delà, la même forme aurait deux valeurs.
+        if matches!(c, Constraint::Angle { .. }) && !(base > 0.0 && base < std::f64::consts::PI) {
+            return Err(format!(
+                "{k}: an angle between two lines must lie strictly between 0 and 180 deg, \
+                 got {:.2} deg (use a parallel constraint for 0 or 180 deg)",
+                base.to_degrees()
+            ));
+        }
         sketch
-            .set_dimension(id, q.base_value())
+            .set_dimension(id, base)
             .map_err(|e| format!("{k}: {e}"))?;
         out.push((
             k.clone(),
-            Value::Quantity(Quantity::from_base(q.base_value(), expected)),
+            Value::Quantity(Quantity::from_base(base, expected)),
         ));
     }
     Ok(out)
@@ -693,7 +708,12 @@ pub fn register_sketch_ops(r: &mut Registry) {
         )],
         |s, p: DimParams| {
             let key = format!("dim_{}", p.constraint);
-            let value = dim_value(&p.value);
+            // Même règle que sketch.dimension : un nombre seul prend l'unité de la cote.
+            let angular = sketch_obj(s, &p.sketch)?
+                .1
+                .constraint(ConstraintId(p.constraint))
+                .is_some_and(|c| c.is_angular());
+            let value = dim_value(&dim_source(&p.value, angular));
             check_solvable(s, &p.sketch, &[(key.clone(), Some(value.clone()))], |sk_| {
                 let c = sk_
                     .constraint(ConstraintId(p.constraint))
@@ -971,16 +991,16 @@ mod tests {
             json!({"sketch": "S", "width": "30 mm", "height": "10 mm"}),
         );
         let line = ids["lines"][0].as_u64().expect("line");
-        // Vertical on a horizontal line conflicts.
-        let res = r
+        // Vertical on a horizontal line would shrink it to a point: refused (R-015).
+        let err = r
             .execute(
                 &mut s,
                 "sketch.add_constraint",
                 json!({"sketch": "S", "constraint": {"Vertical": {"line": line}}}),
                 ExecOptions::default(),
             )
-            .expect("op runs");
-        assert!(!res.errors.is_empty(), "conflict must be reported");
+            .expect_err("refused");
+        assert!(err.to_string().contains("shrink it to a point"), "{err}");
     }
 
     #[test]
@@ -1121,5 +1141,85 @@ mod tests {
         let st = run(&mut s, &r, "sketch.status", json!({"sketch": "S"}));
         assert_eq!(st["status"], "fully constrained", "{st}");
         assert!(st["suggestions"].as_array().expect("empty").is_empty());
+    }
+
+    /// Direction (degrees) of line `line` in the solved sketch `S`.
+    fn solved_direction(s: &Session, line: u64) -> f64 {
+        let o = s.doc.by_name("S").expect("S");
+        let Some(Value::Json(j)) = s.doc.outputs(o.id).and_then(|out| out.get("solved")) else {
+            panic!("S not solved: {:?}", s.doc.state(o.id));
+        };
+        let sk: Sketch = serde_json::from_value(j.clone()).expect("sketch");
+        let (a, b) = sk
+            .line(gustave_sketch::LineId(gustave_sketch::EntityId(
+                line as u32,
+            )))
+            .expect("line");
+        (b.y - a.y).atan2(b.x - a.x).to_degrees()
+    }
+
+    // R-010 : un angle sans unité (nombre, expression, paramètre) est en degrés, partout.
+    #[test]
+    fn plain_angle_dimensions_are_degrees() {
+        let r = crate::full_registry();
+        for v in ["45", "90/2", "a", "b", "45 deg", "= 30 + 15"] {
+            let mut s = crate::session(gustave_document::Document::new("t"), "test");
+            run(
+                &mut s,
+                &r,
+                "core.parameter.set",
+                json!({"name": "a", "value": "45"}),
+            );
+            run(
+                &mut s,
+                &r,
+                "core.parameter.set",
+                json!({"name": "b", "value": "45 deg"}),
+            );
+            run(&mut s, &r, "sketch.create", json!({"name": "S"}));
+            let l1 = run(
+                &mut s,
+                &r,
+                "sketch.add_line",
+                json!({"sketch": "S", "start": [0, 0], "end": [10, 0]}),
+            );
+            let l2 = run(
+                &mut s,
+                &r,
+                "sketch.add_line",
+                json!({"sketch": "S", "start": [0, 0], "end": [7, 7.5]}),
+            );
+            let d = run(
+                &mut s,
+                &r,
+                "sketch.dimension",
+                json!({"sketch": "S", "kind": "angle", "entities": [l1["entity"], l2["entity"]], "value": v}),
+            );
+            let dir = solved_direction(&s, l2["entity"].as_u64().expect("id"))
+                - solved_direction(&s, l1["entity"].as_u64().expect("id"));
+            assert!((dir - 45.0).abs() < 1e-6, "`{v}` → {dir}");
+            // sketch.set_dimension: same rule.
+            run(
+                &mut s,
+                &r,
+                "sketch.set_dimension",
+                json!({"sketch": "S", "constraint": d["constraint"], "value": "120"}),
+            );
+            let dir = solved_direction(&s, l2["entity"].as_u64().expect("id"))
+                - solved_direction(&s, l1["entity"].as_u64().expect("id"));
+            assert!((dir - 120.0).abs() < 1e-6, "120 → {dir}");
+            // Out of (0, 180): refused with a message.
+            for bad in ["0", "180", "200 deg", "-30"] {
+                let e = r
+                    .execute(
+                        &mut s,
+                        "sketch.set_dimension",
+                        json!({"sketch": "S", "constraint": d["constraint"], "value": bad}),
+                        ExecOptions::default(),
+                    )
+                    .expect_err(bad);
+                assert!(e.to_string().contains("between 0 and 180"), "{bad}: {e}");
+            }
+        }
     }
 }

@@ -745,3 +745,88 @@ fn driven_dimensions_follow_the_geometry_and_never_over_constrain() {
         "not a dimension"
     );
 }
+
+/// Two lines sharing a point: `L1` fixed along +X, `L2` of length 30 at an angle to it
+/// (the measured angle). Returns `L2`, the angle constraint and its initial value.
+fn angle_pair(s: &mut Sketch, end: Point2) -> (LineId, ConstraintId, f64) {
+    let o = s.add_point(p(0.0, 0.0));
+    let a = s.add_point(p(50.0, 0.0));
+    let b = s.add_point(end);
+    let l1 = s.add_line(o, a).unwrap();
+    let l2 = s.add_line(a, b).unwrap();
+    s.add_constraint(C::Fixed {
+        point: o,
+        at: p(0.0, 0.0),
+    })
+    .unwrap();
+    s.add_constraint(C::Horizontal { line: l1 }).unwrap();
+    s.add_constraint(C::Distance {
+        a: o,
+        b: a,
+        value: 50.0,
+    })
+    .unwrap();
+    s.add_constraint(C::Distance { a, b, value: 30.0 }).unwrap();
+    let measured = s
+        .measure(&C::Angle {
+            a: l1,
+            b: l2,
+            value: 0.0,
+        })
+        .unwrap();
+    let c = s
+        .add_constraint(C::Angle {
+            a: l1,
+            b: l2,
+            value: measured,
+        })
+        .unwrap();
+    (l2, c, measured)
+}
+
+fn direction_deg(s: &Sketch, l: LineId) -> f64 {
+    let (a, b) = s.line(l).unwrap();
+    (b.y - a.y).atan2(b.x - a.x).to_degrees()
+}
+
+// R-011 : même valeur ⇒ même forme, quelle que soit la suite des saisies.
+#[test]
+fn angle_dimension_does_not_depend_on_the_history_of_values() {
+    // L2 drawn "forward" (60°) and "backward" (the measured angle is the same modulo π).
+    for end in [p(65.0, 26.0), p(35.0, -26.0)] {
+        let mut s = Sketch::new();
+        let (l2, c, first) = angle_pair(&mut s, end);
+        assert!(s.solve().converged);
+        let initial = direction_deg(&s, l2);
+        for v in [120.0, 170.0, 100.0, 175.0, 20.0, 179.0, 1.0, 90.0] {
+            s.set_dimension(c, f64::to_radians(v)).unwrap();
+            assert!(s.solve().converged, "{v}");
+        }
+        s.set_dimension(c, first).unwrap();
+        assert!(s.solve().converged);
+        let now = direction_deg(&s, l2);
+        assert!((now - initial).abs() < 1e-6, "{initial} → {now}");
+    }
+}
+
+// R-015 : une ligne ne peut pas être à la fois horizontale et verticale.
+#[test]
+fn constraints_shrinking_a_line_to_a_point_are_refused() {
+    let mut s = Sketch::new();
+    let a = s.add_point(p(0.0, 0.0));
+    let b = s.add_point(p(10.0, 1.0));
+    let l = s.add_line(a, b).unwrap();
+    s.add_constraint(C::Horizontal { line: l }).unwrap();
+    let e = s.add_constraint(C::Vertical { line: l }).unwrap_err();
+    assert!(e.to_string().contains("point"), "{e}");
+    let e = s.add_constraint(C::Coincident { a, b }).unwrap_err();
+    assert!(e.to_string().contains("point"), "{e}");
+    let e = s
+        .add_constraint(C::Perpendicular { a: l, b: l })
+        .unwrap_err();
+    assert!(e.to_string().contains("point"), "{e}");
+    // Another line may be vertical.
+    let c = s.add_point(p(10.0, 10.0));
+    let l2 = s.add_line(b, c).unwrap();
+    s.add_constraint(C::Vertical { line: l2 }).unwrap();
+}

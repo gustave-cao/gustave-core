@@ -662,6 +662,103 @@ pub(crate) fn expr_dependencies(names: &HashMap<String, ObjectId>, src: &str) ->
         .collect()
 }
 
+/// Rewrites the sub-element paths of `old` in text held by a value (texts, lists, JSON
+/// strings): `old/…` becomes `new/…` and `old.x` becomes `new.x` when `old` is a whole
+/// word. Returns `None` when nothing changes. Expressions are handled separately.
+pub(crate) fn rename_paths_in_value(v: &Value, old: &str, new: &str) -> Option<Value> {
+    match v {
+        Value::Text(t) => rename_paths(t, old, new).map(Value::Text),
+        Value::List(items) => {
+            let renamed: Vec<Option<Value>> = items
+                .iter()
+                .map(|i| rename_paths_in_value(i, old, new))
+                .collect();
+            if renamed.iter().all(Option::is_none) {
+                return None;
+            }
+            Some(Value::List(
+                renamed
+                    .into_iter()
+                    .zip(items)
+                    .map(|(r, i)| r.unwrap_or_else(|| i.clone()))
+                    .collect(),
+            ))
+        }
+        Value::Json(j) => rename_paths_in_json(j, old, new).map(Value::Json),
+        _ => None,
+    }
+}
+
+fn rename_paths_in_json(j: &serde_json::Value, old: &str, new: &str) -> Option<serde_json::Value> {
+    use serde_json::Value as J;
+    match j {
+        J::String(t) => rename_paths(t, old, new).map(J::String),
+        J::Array(items) => {
+            let renamed: Vec<Option<J>> = items
+                .iter()
+                .map(|i| rename_paths_in_json(i, old, new))
+                .collect();
+            if renamed.iter().all(Option::is_none) {
+                return None;
+            }
+            Some(J::Array(
+                renamed
+                    .into_iter()
+                    .zip(items)
+                    .map(|(r, i)| r.unwrap_or_else(|| i.clone()))
+                    .collect(),
+            ))
+        }
+        J::Object(map) => {
+            let mut out = map.clone();
+            let mut changed = false;
+            for (k, v) in map {
+                if let Some(nv) = rename_paths_in_json(v, old, new) {
+                    out.insert(k.clone(), nv);
+                    changed = true;
+                }
+            }
+            changed.then_some(J::Object(out))
+        }
+        _ => None,
+    }
+}
+
+/// Text version of [`rename_paths_in_value`].
+fn rename_paths(text: &str, old: &str, new: &str) -> Option<String> {
+    if old.is_empty() || !text.contains(old) {
+        return None;
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut i = 0;
+    while let Some(pos) = text[i..].find(old) {
+        let at = i + pos;
+        let end = at + old.len();
+        let before_ok = text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(word(c) || c == '/' || c == '.'));
+        let mut rest = text[end..].chars();
+        let after_ok = match rest.next() {
+            Some('/') => true,
+            Some('.') => rest.next().is_some_and(|c| c.is_alphabetic() || c == '_'),
+            _ => false,
+        };
+        out.push_str(&text[i..at]);
+        if before_ok && after_ok {
+            out.push_str(new);
+            changed = true;
+        } else {
+            out.push_str(old);
+        }
+        i = end;
+    }
+    out.push_str(&text[i..]);
+    changed.then_some(out)
+}
+
 impl Transaction<'_> {
     pub(crate) fn record(&mut self, c: Change) -> Result<(), DocError> {
         self.doc.apply(&c)?;
@@ -763,16 +860,30 @@ impl Transaction<'_> {
             old: old.clone(),
             new: new.to_string(),
         })?;
-        // Rewrite expressions in all objects.
+        // Rewrite expressions in all objects, and the references to sub-elements of the
+        // object stored as text (`Extrude1/end & Extrude1/side[2:5]`, `Hole1.frame`) —
+        // otherwise a rename breaks the persistent references of the features that use
+        // its faces and edges (review R-005). A rewrite that fails aborts the rename.
         let mut rewrites = Vec::new();
         for o in self.doc.objects.values() {
             for (k, v) in &o.props {
                 if let Value::Expr(src) = v {
-                    if let Ok(mut e) = gustave_expr::parse(src) {
-                        if e.rename_prefix(&old, new).is_ok_and(|n| n > 0) {
-                            rewrites.push((o.id, k.clone(), Value::Expr(e.to_string())));
+                    let Ok(mut e) = gustave_expr::parse(src) else {
+                        continue;
+                    };
+                    match e.rename_prefix(&old, new) {
+                        Ok(0) => {}
+                        Ok(_) => rewrites.push((o.id, k.clone(), Value::Expr(e.to_string()))),
+                        Err(err) => {
+                            return Err(DocError::RenameRefused {
+                                old: old.clone(),
+                                new: new.to_string(),
+                                reason: format!("`{}.{k}` = `{src}`: {err}", o.name),
+                            });
                         }
                     }
+                } else if let Some(nv) = rename_paths_in_value(v, &old, new) {
+                    rewrites.push((o.id, k.clone(), nv));
                 }
             }
         }
