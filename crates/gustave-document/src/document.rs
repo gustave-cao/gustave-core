@@ -216,6 +216,30 @@ impl Document {
         self.outputs.get(&id).map(|o| &**o)
     }
 
+    /// Undo stack (oldest first): labels and structured calls (R-403).
+    pub fn undo_records(&self) -> impl DoubleEndedIterator<Item = &TransactionRecord> {
+        self.undo.iter().map(|t| t.as_ref())
+    }
+
+    /// Redo stack (the next step to redo last).
+    pub fn redo_records(&self) -> impl DoubleEndedIterator<Item = &TransactionRecord> {
+        self.redo.iter().map(|t| t.as_ref())
+    }
+
+    /// Number of undo steps.
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Records the operation call that made the last undo step (called by the operation
+    /// registry right after the call, outside any group). Nothing happens when the
+    /// history is empty.
+    pub fn describe_last_step(&mut self, call: crate::OpCall) {
+        if let Some(last) = self.undo.last_mut() {
+            Arc::make_mut(last).call = Some(call);
+        }
+    }
+
     /// Labels of the undo stack (oldest first).
     pub fn undo_labels(&self) -> Vec<&str> {
         self.undo.iter().map(|t| t.label.as_str()).collect()
@@ -254,6 +278,7 @@ impl Document {
                         label: label.into(),
                         origin: origin.into(),
                         changes,
+                        call: None,
                     }));
                 }
                 Ok(r)
@@ -318,6 +343,7 @@ impl Document {
                 label: label.into(),
                 origin: origin.into(),
                 changes,
+                call: None,
             }));
         }
         Ok(n)

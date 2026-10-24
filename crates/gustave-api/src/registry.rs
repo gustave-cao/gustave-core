@@ -640,10 +640,22 @@ impl Registry {
         }
         // Pas de copie du document : les changements sont déduits du journal des `Change`s
         // appliqués par l'opération (même résultat qu'un diff complet avant/après).
+        let depth = session.doc.undo_depth();
+        let call_params = (!id.starts_with("core.history.")).then(|| params.clone());
         let (result, journal) = self.run_journaled(session, id, params);
         let result = result?;
         let report = session.doc.recompute(&session.features);
         let (changes, created) = journal.report(&result, &session.doc);
+        // Pas d'annulation structuré (R-403) : l'interface rédige son libellé à partir de
+        // l'opération et de ses paramètres, pas du libellé anglais.
+        let one_step = session.doc.undo_depth() == depth + 1 && !session.doc.in_group();
+        if let (Some(params), true) = (call_params, one_step) {
+            session.doc.describe_last_step(gustave_document::OpCall {
+                op: id.to_string(),
+                params,
+                created: created.iter().filter_map(|c| c.name.clone()).collect(),
+            });
+        }
         Ok(ExecResult {
             op: id.to_string(),
             created,

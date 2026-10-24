@@ -126,12 +126,32 @@ impl Change {
 /// A committed transaction: a labelled list of changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransactionRecord {
-    /// Human-readable label (shown in the undo history).
+    /// Human-readable label (English; logs, command line, language models).
     pub label: String,
     /// Origin of the transaction (e.g. `gui`, `cli`, `mcp`, `ai:<provider>`).
     pub origin: String,
     /// Changes in application order.
     pub changes: Vec<Change>,
+    /// The operation call that made this undo step, when it went through the operation
+    /// registry: an interface words its own label from it (review doc 19, R-403).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<OpCall>,
+}
+
+/// Structured description of an undo step: the operation, its parameters and the names
+/// of the objects it created. Interfaces build a localised label from it
+/// (`operation title (object)`), the English [`TransactionRecord::label`] staying for
+/// logs and the command line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OpCall {
+    /// Operation id (`sketch.draw`, `core.property.set`…).
+    pub op: String,
+    /// Call parameters (as given to the operation).
+    #[serde(default)]
+    pub params: serde_json::Value,
+    /// Names of the document objects the call created.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created: Vec<String>,
 }
 
 /// Builder handed to [`crate::Document::transact`]: every edit is applied immediately and

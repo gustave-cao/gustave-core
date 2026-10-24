@@ -284,8 +284,12 @@ struct ConvertResult {
 
 #[derive(Serialize, JsonSchema)]
 struct HistoryResult {
-    /// Label of the transaction undone/redone.
+    /// Label of the transaction undone/redone (English).
     label: String,
+    /// The operation call of that transaction, when known (an interface words its own
+    /// label from it, R-403).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call: Option<gustave_document::OpCall>,
 }
 
 fn tx<R>(
@@ -788,9 +792,13 @@ pub fn register_core(r: &mut Registry) {
         Risk::Write,
         vec![("Undo", json!({}))],
         |s, _: Empty| {
-            Ok(HistoryResult {
-                label: s.doc.undo()?,
-            })
+            let label = s.doc.undo()?;
+            let call = s
+                .doc
+                .redo_records()
+                .next_back()
+                .and_then(|r| r.call.clone());
+            Ok(HistoryResult { label, call })
         },
     ));
 
@@ -801,9 +809,13 @@ pub fn register_core(r: &mut Registry) {
         Risk::Write,
         vec![("Redo", json!({}))],
         |s, _: Empty| {
-            Ok(HistoryResult {
-                label: s.doc.redo()?,
-            })
+            let label = s.doc.redo()?;
+            let call = s
+                .doc
+                .undo_records()
+                .next_back()
+                .and_then(|r| r.call.clone());
+            Ok(HistoryResult { label, call })
         },
     ));
 }

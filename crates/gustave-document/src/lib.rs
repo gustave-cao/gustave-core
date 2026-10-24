@@ -40,5 +40,5 @@ pub use feature::{EvalContext, Feature, FeatureRegistry, InsertHook, Outputs, Pa
 pub use object::{Object, ObjectId, ObjectState};
 pub use recompute::{CancelToken, RecomputeReport};
 pub use rollback::{GLOBAL_KINDS, is_global_kind};
-pub use transaction::{Change, Transaction, TransactionRecord};
+pub use transaction::{Change, OpCall, Transaction, TransactionRecord};
 pub use value::{Value, json_is_native};
