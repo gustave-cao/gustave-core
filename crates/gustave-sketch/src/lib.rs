@@ -38,7 +38,7 @@ mod sketch;
 mod solver;
 mod suggest;
 
-pub use constraint::Constraint;
+pub use constraint::{Constraint, EdgeTarget};
 pub use entity::{EXTERNAL_ORIGIN, EXTERNAL_X_AXIS, EXTERNAL_Y_AXIS, Entity, EntityKind};
 pub use error::SketchError;
 pub use external::ExternalGeometry;

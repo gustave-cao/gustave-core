@@ -1714,6 +1714,24 @@ mod tests {
                 point: pts[10],
                 at: Point2::new(1.0, 2.0),
             },
+            C::EdgeDistance {
+                circle: cc1,
+                to: crate::EdgeTarget::Point(pts[3]),
+                max: false,
+                value: 1.0,
+            },
+            C::EdgeDistance {
+                circle: ca1,
+                to: crate::EdgeTarget::Circle(cc2),
+                max: true,
+                value: 9.0,
+            },
+            C::EdgeDistance {
+                circle: ca2,
+                to: crate::EdgeTarget::Line(l1),
+                max: false,
+                value: 0.5,
+            },
         ];
         for c in cs {
             s.add_constraint(c).unwrap();

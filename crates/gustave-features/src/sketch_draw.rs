@@ -878,6 +878,58 @@ fn with_value(c: Constraint, v: f64) -> Constraint {
     }
 }
 
+/// `dimpos_<n>` of the typed dimensions of a drawn shape (solved geometry `sketch`):
+/// widths below the shape, heights at its right, lengths beside the line, at a gap
+/// proportional to the shape (revue doc 19, R-118).
+fn typed_placements(sketch: &Sketch, out: &DrawResult) -> Vec<(String, Value)> {
+    let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
+    let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for id in &out.entities {
+        let Some(e) = sketch.entity(EntityId(*id)) else {
+            continue;
+        };
+        for p in e.referenced_points() {
+            if let Ok(q) = sketch.point(p) {
+                lo = Point2::new(lo.x.min(q.x), lo.y.min(q.y));
+                hi = Point2::new(hi.x.max(q.x), hi.y.max(q.y));
+            }
+        }
+    }
+    if !(lo.x.is_finite() && hi.x.is_finite()) {
+        return Vec::new();
+    }
+    let gap = (0.2 * (hi.x - lo.x).max(hi.y - lo.y)).clamp(2.0, 15.0);
+    let round = |v: f64| (v * 1e6).round() / 1e6 + 0.0;
+    let mut placed = Vec::new();
+    for id in &out.dimensions {
+        let Some(c) = sketch.constraint(gustave_sketch::ConstraintId(*id)) else {
+            continue;
+        };
+        let pt = |p: PointId| sketch.point(p).ok();
+        let at = match *c {
+            Constraint::HorizontalDistance { a, b, .. } => pt(a)
+                .zip(pt(b))
+                .map(|(a, b)| Point2::new(a.midpoint(b).x, lo.y - gap)),
+            Constraint::VerticalDistance { a, b, .. } => pt(a)
+                .zip(pt(b))
+                .map(|(a, b)| Point2::new(hi.x + gap, a.midpoint(b).y)),
+            Constraint::Distance { a, b, .. } => pt(a).zip(pt(b)).and_then(|(a, b)| {
+                let n = gustave_math::Vec2::new(a.y - b.y, b.x - a.x).normalized()?;
+                Some(a.midpoint(b) + n * gap)
+            }),
+            _ => None,
+        };
+        let (Some(at), Some(anchor)) = (at, sketch.dimension_anchor(c)) else {
+            continue;
+        };
+        placed.push((
+            format!("dimpos_{id}"),
+            Value::Json(json!([round(at.x - anchor.x), round(at.y - anchor.y)])),
+        ));
+    }
+    placed
+}
+
 fn draw(s: &mut Session, p: DrawParams) -> Result<DrawResult, OpError> {
     p.validate().map_err(|m| invalid("sketch.draw", m))?;
     s.doc.recompute(&s.features);
@@ -909,16 +961,23 @@ fn draw(s: &mut Session, p: DrawParams) -> Result<DrawResult, OpError> {
         object.props.insert(k.clone(), v.clone());
     }
     let mut trial = sketch.clone();
-    if let Err(m) = solve_checked(&mut trial, &object, |v| eval_in(&s.doc, v)) {
+    let solved = solve_checked(&mut trial, &object, |v| eval_in(&s.doc, v));
+    if let Err(m) = &solved {
         if !was_error {
             return Err(crate::sketch::would_break(
                 format!(
                     "drawing this {} would break the sketch: {m}",
                     p.shape.name()
                 ),
-                m,
+                m.clone(),
             ));
         }
+    }
+    // Cotes tapées placées contre la forme (revue doc 19, R-118) : sans position,
+    // l'affichage les rangerait au bord de toute l'esquisse, loin de la forme.
+    let mut props = props;
+    if solved.is_ok() {
+        props.extend(typed_placements(&trial, &out));
     }
     out.created = sketch_created(&before, &sketch, &p.sketch);
     let origin = s.origin.clone();
@@ -1268,6 +1327,24 @@ mod tests {
         assert!(((c0.x - c2.x).abs() - 40.0).abs() < 1e-6, "{c0:?} {c2:?}");
         assert!(((c0.y - c2.y).abs() - 20.0).abs() < 1e-6, "{c0:?} {c2:?}");
         assert!(c2.x < c0.x && c2.y < c0.y, "drawing direction kept");
+        // R-118 : cotes placées contre la forme — largeur sous le rectangle, hauteur à sa
+        // droite, à quelques millimètres.
+        let at = |id: u32| {
+            let c = sk
+                .constraint(gustave_sketch::ConstraintId(id))
+                .expect("dim");
+            let anchor = sk.dimension_anchor(c).expect("anchor");
+            match o.props.get(&format!("dimpos_{id}")) {
+                Some(Value::Json(j)) => Point2::new(
+                    anchor.x + j[0].as_f64().expect("x"),
+                    anchor.y + j[1].as_f64().expect("y"),
+                ),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (w, h) = (at(d.dimensions[0]), at(d.dimensions[1]));
+        assert!(w.y < c2.y && w.y > c2.y - 16.0, "{w:?}");
+        assert!(h.x > c0.x && h.x < c0.x + 16.0, "{h:?}");
 
         // Line with length and angle, circle with a diameter, arc with radius and sweep.
         let l = draw_json(

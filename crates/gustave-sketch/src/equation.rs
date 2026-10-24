@@ -231,6 +231,26 @@ pub(crate) enum EqKind {
         sin: f64,
         oriented: bool,
     },
+    /// `|q - c1| + k (r1 + r2) - c`: gap between the edge of a circle (centre `c1`,
+    /// radius `r1`) and a point `q` or the edge of a second circle (centre `q`, radius
+    /// `r2`); `k = -1` for the nearest edges, `+1` for the farthest ones.
+    EdgeGap {
+        c1: Pt,
+        r1: Rad,
+        q: Pt,
+        r2: Option<Rad>,
+        k: f64,
+        c: f64,
+    },
+    /// `|dist(center, line (a, b))| + k r - c`: gap between the edge of a circle and a line.
+    LineGap {
+        a: Pt,
+        b: Pt,
+        center: Pt,
+        r: Rad,
+        k: f64,
+        c: f64,
+    },
     /// `(q - p) · (b - a) / |b - a|` (segment `pq` perpendicular to the axis).
     SymPerp { p: Pt, q: Pt, a: Pt, b: Pt },
     /// Signed distance from the midpoint of `pq` to the axis `(a, b)`.
@@ -321,7 +341,9 @@ impl EqKind {
             EqKind::PtLine {
                 p, a, b, abs: true, ..
             } => Some(signed_dist(v, p, a, b)),
-            EqKind::LineTangent { a, b, center, .. } => Some(signed_dist(v, center, a, b)),
+            EqKind::LineTangent { a, b, center, .. } | EqKind::LineGap { a, b, center, .. } => {
+                Some(signed_dist(v, center, a, b))
+            }
             EqKind::CircleTangent {
                 r1,
                 r2,
@@ -339,7 +361,9 @@ impl EqKind {
             EqKind::PtLine {
                 p, a, b, abs: true, ..
             } => Some((p, a, b)),
-            EqKind::LineTangent { a, b, center, .. } => Some((center, a, b)),
+            EqKind::LineTangent { a, b, center, .. } | EqKind::LineGap { a, b, center, .. } => {
+                Some((center, a, b))
+            }
             _ => None,
         }
     }
@@ -448,6 +472,30 @@ impl EqKind {
                     s
                 }
             }
+            EqKind::EdgeGap {
+                c1,
+                r1,
+                q,
+                r2,
+                k,
+                c,
+            } => {
+                let (x1, y1) = pt(v, c1);
+                let (x2, y2) = pt(v, q);
+                let mut r = radius(v, r1);
+                if let Some(r2) = r2 {
+                    r = r + radius(v, r2);
+                }
+                norm(x2 - x1, y2 - y1) + r * k - c
+            }
+            EqKind::LineGap {
+                a,
+                b,
+                center,
+                r,
+                k,
+                c,
+            } => absb(signed_dist(v, center, a, b)) + radius(v, r) * k - c,
             EqKind::SymPerp { p, q, a, b } => {
                 let (px, py) = pt(v, p);
                 let (qx, qy) = pt(v, q);

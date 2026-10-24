@@ -182,6 +182,20 @@ pub enum Constraint {
         /// Angle in radians (`0 < value < 2π`).
         value: f64,
     },
+    /// Distance from the edge of a circle or arc to a point, a line or the edge of
+    /// another circle or arc: the centre distance (centre–line distance for a line) minus
+    /// each radius (`max: false`, nearest edges) or plus each radius (`max: true`,
+    /// farthest edges).
+    EdgeDistance {
+        /// The circle or arc.
+        circle: CircularId,
+        /// What the distance is measured to.
+        to: EdgeTarget,
+        /// Farthest edges instead of the nearest ones.
+        max: bool,
+        /// Distance in millimetres.
+        value: f64,
+    },
     /// A point is locked at a given position.
     Fixed {
         /// The point.
@@ -189,6 +203,28 @@ pub enum Constraint {
         /// Locked position.
         at: Point2,
     },
+}
+
+/// Second item of a [`Constraint::EdgeDistance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EdgeTarget {
+    /// A point.
+    Point(PointId),
+    /// The (infinite) supporting line of a segment.
+    Line(LineId),
+    /// The edge of a circle or arc.
+    Circle(CircularId),
+}
+
+impl EdgeTarget {
+    /// Entity referenced.
+    pub fn entity(&self) -> EntityId {
+        match *self {
+            EdgeTarget::Point(p) => p.0,
+            EdgeTarget::Line(l) => l.0,
+            EdgeTarget::Circle(c) => c.entity(),
+        }
+    }
 }
 
 impl Constraint {
@@ -217,6 +253,7 @@ impl Constraint {
             Constraint::Diameter { .. } => "diameter",
             Constraint::Inclination { .. } => "inclination",
             Constraint::ArcAngle { .. } => "arc-angle",
+            Constraint::EdgeDistance { .. } => "edge-distance",
             Constraint::Fixed { .. } => "fixed",
         }
     }
@@ -232,7 +269,8 @@ impl Constraint {
             | Constraint::Radius { value, .. }
             | Constraint::Diameter { value, .. }
             | Constraint::Inclination { value, .. }
-            | Constraint::ArcAngle { value, .. } => Some(value),
+            | Constraint::ArcAngle { value, .. }
+            | Constraint::EdgeDistance { value, .. } => Some(value),
             _ => None,
         }
     }
@@ -248,7 +286,8 @@ impl Constraint {
             | Constraint::Radius { value, .. }
             | Constraint::Diameter { value, .. }
             | Constraint::Inclination { value, .. }
-            | Constraint::ArcAngle { value, .. } => Some(value),
+            | Constraint::ArcAngle { value, .. }
+            | Constraint::EdgeDistance { value, .. } => Some(value),
             _ => None,
         }
     }
@@ -280,6 +319,7 @@ impl Constraint {
             Constraint::Fixed { point, .. } => vec![point.0],
             Constraint::Inclination { line, .. } => vec![line.0],
             Constraint::ArcAngle { arc, .. } => vec![arc.0],
+            Constraint::EdgeDistance { circle, to, .. } => vec![circle.entity(), to.entity()],
         }
     }
 

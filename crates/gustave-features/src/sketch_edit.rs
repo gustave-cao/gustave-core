@@ -7,7 +7,10 @@
 //! - **Cote intelligente** : `sketch.dimension` déduit la cote de la sélection (une ligne →
 //!   longueur, deux points → distance, point + ligne → distance point-ligne, deux lignes →
 //!   distance si parallèles, angle sinon, cercle → diamètre, arc → rayon ; un cercle ou un
-//!   arc associé à un point ou une ligne compte pour son centre). Sans valeur, la cote prend
+//!   arc associé à un point ou une ligne compte pour son centre ; une ligne et sa propre
+//!   extrémité → longueur de la ligne). Les distances bord à bord d'un cercle
+//!   (`min_distance`, `max_distance`) et l'angle (inclinaison d'une ligne, ouverture d'un
+//!   arc, secteur entre deux lignes selon leur ordre) se demandent par `kind`. Sans valeur, la cote prend
 //!   la mesure courante (rien ne bouge) ; avec une valeur (nombre, quantité, expression ou
 //!   nom de paramètre), elle est **pilotante** et déplace la géométrie, le tout en une
 //!   seule transaction.
@@ -30,8 +33,8 @@ use gustave_api::{Created, OpError, Registry, Risk, Session, TypedOp};
 use gustave_document::{Fault, ObjectState, Value, codes};
 use gustave_math::Point2;
 use gustave_sketch::{
-    ArcId, CircleId, CircularId, Constraint, ConstraintId, EntityId, EntityKind, LineId, PointId,
-    Sketch, SketchStatus, SolveReport,
+    ArcId, CircleId, CircularId, Constraint, ConstraintId, EdgeTarget, EntityId, EntityKind,
+    LineId, PointId, Sketch, SketchStatus, SolveReport,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -57,6 +60,12 @@ pub enum DimensionKind {
     Radius,
     /// Diameter of a circle or arc.
     Diameter,
+    /// Distance from the nearest edge of a circle or arc (to a point, a line or the
+    /// nearest edge of another circle or arc).
+    MinDistance,
+    /// Distance from the farthest edge of a circle or arc (to a point, a line or the
+    /// farthest edge of another circle or arc).
+    MaxDistance,
 }
 
 /// Parameters of `sketch.dimension`.
@@ -246,6 +255,22 @@ pub fn infer_dimension(
             }
         }
         [x, Sel::Line(l)] | [Sel::Line(l), x] => {
+            // Une ligne et sa propre extrémité : la longueur de la ligne (R-117), jamais
+            // une distance point-ligne nulle.
+            let (start, end) = s.line_points(*l).map_err(|e| e.to_string())?;
+            if let Sel::Point(p) = x {
+                if *p == start || *p == end {
+                    return points_dim(s, start, end, kind);
+                }
+            }
+            if let (Sel::Circular(c), K::MinDistance | K::MaxDistance) = (x, kind) {
+                return Ok(Constraint::EdgeDistance {
+                    circle: *c,
+                    to: EdgeTarget::Line(*l),
+                    max: kind == K::MaxDistance,
+                    value: 0.0,
+                });
+            }
             let p = as_point(*x).ok_or("unsupported selection")?;
             match kind {
                 K::Auto | K::Distance => Ok(Constraint::PointLineDistance {
@@ -257,6 +282,23 @@ pub fn infer_dimension(
                     "a {k:?} dimension between a point and a line is not supported"
                 )),
             }
+        }
+        [x, y] if matches!(kind, K::MinDistance | K::MaxDistance) => {
+            let (circle, other) = match (x, y) {
+                (Sel::Circular(c), o) | (o, Sel::Circular(c)) => (*c, *o),
+                _ => return Err("an edge distance needs a circle or an arc".into()),
+            };
+            let to = match other {
+                Sel::Point(p) => EdgeTarget::Point(p),
+                Sel::Circular(o) => EdgeTarget::Circle(o),
+                Sel::Line(l) => EdgeTarget::Line(l),
+            };
+            Ok(Constraint::EdgeDistance {
+                circle,
+                to,
+                max: kind == K::MaxDistance,
+                value: 0.0,
+            })
         }
         [x, y] => {
             let (a, b) = (
@@ -442,7 +484,8 @@ fn gustave_sketch_value_mut(c: &mut Constraint) -> Option<&mut f64> {
         | Constraint::Radius { value, .. }
         | Constraint::Diameter { value, .. }
         | Constraint::Inclination { value, .. }
-        | Constraint::ArcAngle { value, .. } => Some(value),
+        | Constraint::ArcAngle { value, .. }
+        | Constraint::EdgeDistance { value, .. } => Some(value),
         _ => None,
     }
 }
@@ -894,9 +937,12 @@ pub fn register_edit_ops(r: &mut Registry) {
         "Smart dimension of 1 or 2 selected entities: a line → its length, two points → \
          their distance, a point and a line → point-line distance, two lines → distance if \
          parallel, else the angle between them, a circle → diameter, an arc → radius (a \
-         circle combined with something else counts as its centre). `kind` forces \
-         `distance`, `horizontal`, `vertical`, `angle` (inclination of one line, sweep of \
-         an arc), `radius` or `diameter`. `value` (number in mm / deg, quantity, expression \
+         circle combined with something else counts as its centre; a line and one of its \
+         own end points → the length of the line). `kind` forces `distance`, `horizontal`, \
+         `vertical`, `angle` (inclination of one line, sweep of an arc, angle between two \
+         lines from the first to the second, counter-clockwise), `radius`, `diameter`, \
+         `min_distance` or `max_distance` (from the nearest / farthest edge of a circle or \
+         arc to a point, a line or the nearest / farthest edge of another circle). `value` (number in mm / deg, quantity, expression \
          or parameter name) drives the geometry; without it the current measurement is \
          used (nothing moves). A dimension already determined by the other constraints is \
          refused (`over-constrained`): pass `driven: true` to add a driven (reference) \
@@ -1063,6 +1109,55 @@ mod tests {
         assert!((pt(&s, c1).x - 40.0).abs() < 1e-6);
     }
 
+    // Revue doc 19, R-117 et R-110.
+    #[test]
+    fn line_and_own_end_point_give_the_length_and_edge_distances_are_inferred() {
+        let (r, mut s) = setup();
+        let d = rect(&r, &mut s);
+        let bottom = d.entities[0];
+        let c0 = d.handle(crate::Handle::Corner0).expect("c0");
+        let sk = crate::sketch_of(&s.doc, "S").expect("sketch");
+        let c = infer_dimension(&sk, &[bottom, c0], DimensionKind::Auto).expect("length");
+        assert!(matches!(c, Constraint::Distance { .. }), "{c:?}");
+        assert!((sk.measure(&c).expect("m") - 40.0).abs() < 1e-9);
+        let c = infer_dimension(&sk, &[c0, bottom], DimensionKind::Horizontal).expect("h");
+        assert!(matches!(c, Constraint::HorizontalDistance { .. }), "{c:?}");
+        // A circle 10 mm above the top side (y = 20), radius 4: centre at y = 34.
+        let circle = run(
+            &r,
+            &mut s,
+            "sketch.draw",
+            json!({"sketch": "S", "shape": {"circle": {"center": [20, 34], "radius": 4}}}),
+        )["entities"][0]
+            .as_u64()
+            .expect("circle") as u32;
+        let top = d.entities[2];
+        let sk = crate::sketch_of(&s.doc, "S").expect("sketch");
+        let near = infer_dimension(&sk, &[circle, top], DimensionKind::MinDistance).expect("min");
+        assert!((sk.measure(&near).expect("m") - 10.0).abs() < 1e-9);
+        let far = infer_dimension(&sk, &[top, circle], DimensionKind::MaxDistance).expect("max");
+        assert!((sk.measure(&far).expect("m") - 18.0).abs() < 1e-9);
+        assert!(infer_dimension(&sk, &[top, bottom], DimensionKind::MinDistance).is_err());
+        // Driving the nearest-edge distance moves the circle: one undo step.
+        let undo = s.doc.undo_labels().len();
+        run(
+            &r,
+            &mut s,
+            "sketch.dimension",
+            json!({"sketch": "S", "entities": [circle, top], "kind": "min_distance", "value": "6"}),
+        );
+        assert_eq!(s.doc.undo_labels().len(), undo + 1);
+        let sk = crate::sketch_of(&s.doc, "S").expect("sketch");
+        let (center, radius) = sk
+            .circle(gustave_sketch::CircleId(EntityId(circle)))
+            .expect("circle");
+        let (t0, _) = sk.line(LineId(EntityId(top))).expect("top");
+        assert!(
+            (center.y - radius - t0.y - 6.0).abs() < 1e-6,
+            "{center:?} {radius} {t0:?}"
+        );
+    }
+
     #[test]
     fn redundant_dimension_is_refused_then_added_as_driven() {
         let (r, mut s) = setup();
@@ -1169,7 +1264,9 @@ mod tests {
             kind(&[c0, c2], DimensionKind::Horizontal),
             "horizontal-distance"
         );
-        assert_eq!(kind(&[c0, b], DimensionKind::Auto), "point-line-distance");
+        assert_eq!(kind(&[c2, b], DimensionKind::Auto), "point-line-distance");
+        // R-117 : une ligne et sa propre extrémité → longueur, pas une distance nulle.
+        assert_eq!(kind(&[c0, b], DimensionKind::Auto), "distance");
         assert_eq!(kind(&[e(&circle)], DimensionKind::Auto), "diameter");
         assert_eq!(kind(&[e(&arc)], DimensionKind::Auto), "radius");
         assert_eq!(kind(&[e(&arc)], DimensionKind::Angle), "arc-angle");
