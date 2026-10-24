@@ -310,6 +310,11 @@ pub struct DrawParams {
     /// for a circle, `radius` / `sweep` for an arc.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dimensions: Vec<DrawDimension>,
+    /// Gap (mm) between the shape and its typed dimensions; the interface passes a fixed
+    /// distance on screen at the current zoom (revue doc 19, vague de contrôle, R-1118).
+    /// By default, a gap proportional to the shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension_gap: Option<f64>,
 }
 
 impl DrawParams {
@@ -885,7 +890,11 @@ fn with_value(c: Constraint, v: f64) -> Constraint {
 /// `dimpos_<n>` of the typed dimensions of a drawn shape (solved geometry `sketch`):
 /// widths below the shape, heights at its right, lengths beside the line, at a gap
 /// proportional to the shape (revue doc 19, R-118).
-fn typed_placements(sketch: &Sketch, out: &DrawResult) -> Vec<(String, Value)> {
+fn typed_placements(
+    sketch: &Sketch,
+    out: &DrawResult,
+    gap: Option<f64>,
+) -> Vec<(String, Value)> {
     let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
     let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
     for id in &out.entities {
@@ -902,7 +911,10 @@ fn typed_placements(sketch: &Sketch, out: &DrawResult) -> Vec<(String, Value)> {
     if !(lo.x.is_finite() && hi.x.is_finite()) {
         return Vec::new();
     }
-    let gap = (0.2 * (hi.x - lo.x).max(hi.y - lo.y)).clamp(2.0, 15.0);
+    let gap = match gap {
+        Some(g) if g.is_finite() && g > 0.0 => g,
+        _ => (0.2 * (hi.x - lo.x).max(hi.y - lo.y)).clamp(2.0, 15.0),
+    };
     let round = |v: f64| (v * 1e6).round() / 1e6 + 0.0;
     let mut placed = Vec::new();
     for id in &out.dimensions {
@@ -981,7 +993,7 @@ fn draw(s: &mut Session, p: DrawParams) -> Result<DrawResult, OpError> {
     // l'affichage les rangerait au bord de toute l'esquisse, loin de la forme.
     let mut props = props;
     if solved.is_ok() {
-        props.extend(typed_placements(&trial, &out));
+        props.extend(typed_placements(&trial, &out, p.dimension_gap));
     }
     out.created = sketch_created(&before, &sketch, &p.sketch);
     let origin = s.origin.clone();
