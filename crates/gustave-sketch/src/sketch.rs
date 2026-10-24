@@ -531,6 +531,10 @@ impl Sketch {
                 u.y.atan2(u.x).rem_euclid(std::f64::consts::TAU)
             }
             C::ArcAngle { arc, .. } => self.arc(arc).ok()?.sweep,
+            C::ArcLength { arc, .. } => {
+                let a = self.arc(arc).ok()?;
+                a.radius * a.sweep
+            }
             C::Radius { circle, .. } => self.radius(circle).ok()?,
             C::Diameter { circle, .. } => 2.0 * self.radius(circle).ok()?,
             // Bords qui se chevauchent (plus proches) : écart négatif.
@@ -650,7 +654,7 @@ impl Sketch {
                 }
             }
             C::Inclination { line, .. } => self.line(line).ok()?.0,
-            C::ArcAngle { arc, .. } => self.arc(arc).ok()?.center,
+            C::ArcAngle { arc, .. } | C::ArcLength { arc, .. } => self.arc(arc).ok()?.center,
             C::Radius { circle, .. } | C::Diameter { circle, .. } => match circle {
                 CircularId::Circle(id) => self.circle(id).ok()?.0,
                 CircularId::Arc(id) => self.arc(id).ok()?.center,
@@ -770,6 +774,12 @@ impl Sketch {
             C::ArcAngle { arc, value } => {
                 self.arc_points(arc)?;
                 if !(value.is_finite() && value > 0.0 && value < std::f64::consts::TAU) {
+                    return Err(SketchError::InvalidValue(value));
+                }
+            }
+            C::ArcLength { arc, value } => {
+                self.arc_points(arc)?;
+                if !(value.is_finite() && value > 0.0) {
                     return Err(SketchError::InvalidValue(value));
                 }
             }
@@ -1165,6 +1175,20 @@ impl Sketch {
                         cos,
                         sin,
                         oriented: false,
+                    },
+                );
+            }
+            C::ArcLength { arc, value } => {
+                let mut sb = SlotBuilder::default();
+                let (center, start, end) = self.arc_pp(arc);
+                let (center, start, end) = (sb.point(center), sb.point(start), sb.point(end));
+                push(
+                    sb,
+                    EqKind::ArcLen {
+                        center,
+                        start,
+                        end,
+                        c: value,
                     },
                 );
             }

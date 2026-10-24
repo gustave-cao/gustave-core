@@ -203,6 +203,14 @@ pub enum Constraint {
         /// Locked position.
         at: Point2,
     },
+    /// Developed length of an arc: radius × sweep (revue doc 19, vague de contrôle,
+    /// R-1121).
+    ArcLength {
+        /// The arc.
+        arc: ArcId,
+        /// Length in millimetres (must be `> 0`).
+        value: f64,
+    },
 }
 
 /// Second item of a [`Constraint::EdgeDistance`].
@@ -255,6 +263,7 @@ impl Constraint {
             Constraint::ArcAngle { .. } => "arc-angle",
             Constraint::EdgeDistance { .. } => "edge-distance",
             Constraint::Fixed { .. } => "fixed",
+            Constraint::ArcLength { .. } => "arc-length",
         }
     }
 
@@ -270,6 +279,7 @@ impl Constraint {
             | Constraint::Diameter { value, .. }
             | Constraint::Inclination { value, .. }
             | Constraint::ArcAngle { value, .. }
+            | Constraint::ArcLength { value, .. }
             | Constraint::EdgeDistance { value, .. } => Some(value),
             _ => None,
         }
@@ -287,6 +297,7 @@ impl Constraint {
             | Constraint::Diameter { value, .. }
             | Constraint::Inclination { value, .. }
             | Constraint::ArcAngle { value, .. }
+            | Constraint::ArcLength { value, .. }
             | Constraint::EdgeDistance { value, .. } => Some(value),
             _ => None,
         }
@@ -318,7 +329,7 @@ impl Constraint {
             }
             Constraint::Fixed { point, .. } => vec![point.0],
             Constraint::Inclination { line, .. } => vec![line.0],
-            Constraint::ArcAngle { arc, .. } => vec![arc.0],
+            Constraint::ArcAngle { arc, .. } | Constraint::ArcLength { arc, .. } => vec![arc.0],
             Constraint::EdgeDistance { circle, to, .. } => vec![circle.entity(), to.entity()],
         }
     }

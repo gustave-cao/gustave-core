@@ -66,6 +66,8 @@ pub enum DimensionKind {
     /// Distance from the farthest edge of a circle or arc (to a point, a line or the
     /// farthest edge of another circle or arc).
     MaxDistance,
+    /// Developed length of an arc (revue doc 19, vague de contrôle, R-1121).
+    ArcLength,
 }
 
 /// Parameters of `sketch.dimension`.
@@ -215,6 +217,10 @@ pub fn infer_dimension(
                 value: 1.0,
             },
             (K::Angle, CircularId::Arc(arc)) => Constraint::ArcAngle {
+                arc: *arc,
+                value: 1.0,
+            },
+            (K::ArcLength, CircularId::Arc(arc)) => Constraint::ArcLength {
                 arc: *arc,
                 value: 1.0,
             },
@@ -485,6 +491,7 @@ fn gustave_sketch_value_mut(c: &mut Constraint) -> Option<&mut f64> {
         | Constraint::Diameter { value, .. }
         | Constraint::Inclination { value, .. }
         | Constraint::ArcAngle { value, .. }
+        | Constraint::ArcLength { value, .. }
         | Constraint::EdgeDistance { value, .. } => Some(value),
         _ => None,
     }

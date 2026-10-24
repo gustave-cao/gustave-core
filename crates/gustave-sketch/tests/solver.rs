@@ -705,6 +705,67 @@ fn inclination_and_arc_angle_drive_the_geometry() {
     );
 }
 
+/// Revue doc 19, vague de contrôle, R-1121 : longueur développée d'un arc.
+#[test]
+fn arc_length_drives_the_sweep_and_the_radius() {
+    let mut s = Sketch::new();
+    let (c, st, en) = (
+        s.add_point(p(0.0, 0.0)),
+        s.add_point(p(10.0, 0.0)),
+        s.add_point(p(0.0, 10.0)),
+    );
+    let arc = s.add_arc(c, st, en).unwrap();
+    for (point, at) in [(c, p(0.0, 0.0)), (st, p(10.0, 0.0))] {
+        s.add_constraint(C::Fixed { point, at }).unwrap();
+    }
+    let quarter = 10.0 * FRAC_PI_2;
+    let id = s
+        .add_constraint(C::ArcLength {
+            arc,
+            value: quarter,
+        })
+        .unwrap();
+    assert_eq!(s.solve().status, SketchStatus::FullyConstrained);
+    assert!((s.measure(s.constraint(id).unwrap()).unwrap() - quarter).abs() < 1e-9);
+    // 25 mm sur un rayon de 10 : balayage de 2,5 rad.
+    s.set_dimension(id, 25.0).unwrap();
+    assert!(s.solve().converged);
+    let g = s.arc(arc).unwrap();
+    assert!((g.radius * g.sweep - 25.0).abs() < 1e-8, "{g:?}");
+    assert!((g.sweep - 2.5).abs() < 1e-8, "{g:?}");
+    // Plus d'un demi-tour.
+    s.set_dimension(id, 50.0).unwrap();
+    assert!(s.solve().converged);
+    let g = s.arc(arc).unwrap();
+    assert!((g.sweep - 5.0).abs() < 1e-8, "{g:?}");
+    assert!(
+        s.add_constraint(C::ArcLength { arc, value: 0.0 }).is_err(),
+        "zero length refused"
+    );
+    // Rayon libre, balayage fixé : la longueur fixe le rayon.
+    let mut s = Sketch::new();
+    let (c, st, en) = (
+        s.add_point(p(0.0, 0.0)),
+        s.add_point(p(10.0, 0.0)),
+        s.add_point(p(0.0, 10.0)),
+    );
+    let arc = s.add_arc(c, st, en).unwrap();
+    s.add_constraint(C::Fixed {
+        point: c,
+        at: p(0.0, 0.0),
+    })
+    .unwrap();
+    s.add_constraint(C::ArcAngle {
+        arc,
+        value: FRAC_PI_2,
+    })
+    .unwrap();
+    s.add_constraint(C::ArcLength { arc, value: 30.0 }).unwrap();
+    assert!(s.solve().converged);
+    let g = s.arc(arc).unwrap();
+    assert!((g.radius - 60.0 / std::f64::consts::PI).abs() < 1e-7, "{g:?}");
+}
+
 #[test]
 fn driven_dimensions_follow_the_geometry_and_never_over_constrain() {
     let mut s = Sketch::new();

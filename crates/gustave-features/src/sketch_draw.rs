@@ -874,6 +874,10 @@ fn with_value(c: Constraint, v: f64) -> Constraint {
                 1.0
             },
         },
+        Constraint::ArcLength { arc, .. } => Constraint::ArcLength {
+            arc,
+            value: pos(v),
+        },
         other => other,
     }
 }

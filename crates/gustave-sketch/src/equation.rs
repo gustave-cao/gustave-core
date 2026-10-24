@@ -30,6 +30,8 @@ pub(crate) trait Real:
     fn cst(v: f64) -> Self;
     /// Square root (derivative set to zero at the origin).
     fn sqrt(self) -> Self;
+    /// Four-quadrant arc tangent of `self / x` (derivative set to zero at the origin).
+    fn atan2(self, x: Self) -> Self;
     /// Absolute value.
     fn abs(self) -> Self {
         if self.val() < 0.0 { -self } else { self }
@@ -45,6 +47,9 @@ impl Real for f64 {
     }
     fn sqrt(self) -> Self {
         f64::sqrt(self.max(0.0))
+    }
+    fn atan2(self, x: Self) -> Self {
+        f64::atan2(self, x)
     }
 }
 
@@ -161,6 +166,20 @@ impl Real for Dual {
         let s = self.v.sqrt();
         self.map(s, 0.5 / s)
     }
+    fn atan2(self, x: Self) -> Self {
+        // d atan2(y, x) = (x dy − y dx) / (x² + y²).
+        let r2 = x.v * x.v + self.v * self.v;
+        let mut d = [0.0; MAX_LOCAL];
+        if r2 > 0.0 {
+            for (i, v) in d.iter_mut().enumerate() {
+                *v = (x.v * self.d[i] - self.v * x.d[i]) / r2;
+            }
+        }
+        Dual {
+            v: self.v.atan2(x.v),
+            d,
+        }
+    }
 }
 
 /// Local slot of a point: indices of its x and y parameters in the local array.
@@ -255,6 +274,14 @@ pub(crate) enum EqKind {
     SymPerp { p: Pt, q: Pt, a: Pt, b: Pt },
     /// Signed distance from the midpoint of `pq` to the axis `(a, b)`.
     SymMid { p: Pt, q: Pt, a: Pt, b: Pt },
+    /// `|start − center| · sweep − c`, the sweep being the counter-clockwise angle from
+    /// the start radius to the end radius, in `(0, 2π]` (developed length of an arc).
+    ArcLen {
+        center: Pt,
+        start: Pt,
+        end: Pt,
+        c: f64,
+    },
 }
 
 /// Residual of an **oriented** angle equation from `s = sin(Δ)` and `c = cos(Δ)`, `Δ`
@@ -512,6 +539,19 @@ impl EqKind {
                 let (dx, dy) = (bx - ax, by - ay);
                 let (mx, my) = ((px + qx) * 0.5, (py + qy) * 0.5);
                 (dx * (my - ay) - dy * (mx - ax)) / safe_len(dx, dy)
+            }
+            EqKind::ArcLen { center, start, end, c } => {
+                let (cx, cy) = pt(v, center);
+                let (sx, sy) = pt(v, start);
+                let (ex, ey) = pt(v, end);
+                let (ux, uy) = (sx - cx, sy - cy);
+                let (wx, wy) = (ex - cx, ey - cy);
+                let mut sweep = (ux * wy - uy * wx).atan2(ux * wx + uy * wy);
+                // Décalage constant : la dérivée ne change pas.
+                if sweep.val() <= 0.0 {
+                    sweep = sweep + std::f64::consts::TAU;
+                }
+                norm(ux, uy) * sweep - c
             }
         }
     }
