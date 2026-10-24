@@ -18,6 +18,7 @@ mod deletion;
 mod document;
 mod error;
 mod expressions;
+mod fault;
 mod feature;
 mod index;
 mod object;
@@ -34,6 +35,7 @@ pub use expressions::{
     ExprProblem, ExpressionUse, ProblemKind, describe_dimension, explain_expression, explain_state,
     inline_references, quantity_literal,
 };
+pub use fault::{Fault, codes, expr_fault};
 pub use feature::{EvalContext, Feature, FeatureRegistry, InsertHook, Outputs, ParameterFeature};
 pub use object::{Object, ObjectId, ObjectState};
 pub use recompute::{CancelToken, RecomputeReport};

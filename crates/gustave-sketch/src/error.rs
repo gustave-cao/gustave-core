@@ -44,3 +44,21 @@ pub enum SketchError {
     #[error("non-finite value")]
     NonFinite,
 }
+
+impl SketchError {
+    /// Stable code of the error (`sketch.*`, same values as `gustave_document::codes`,
+    /// ADR-0021): decide on it, never on the message.
+    pub fn code(&self) -> &'static str {
+        match self {
+            SketchError::UnknownEntity(_) => "sketch.unknown_entity",
+            SketchError::WrongEntityKind { .. } => "sketch.wrong_entity_kind",
+            SketchError::UnknownConstraint(_) => "sketch.unknown_constraint",
+            SketchError::UnknownParam(_) => "sketch.unknown_param",
+            SketchError::EntityInUse { .. } => "sketch.entity_in_use",
+            SketchError::NotADimension(_) => "sketch.not_a_dimension",
+            SketchError::InvalidValue(_) => "sketch.invalid_value",
+            SketchError::Degenerate(_) => "sketch.degenerate",
+            SketchError::NonFinite => "sketch.non_finite",
+        }
+    }
+}

@@ -27,7 +27,7 @@ use crate::sketch::{
     solve_checked,
 };
 use gustave_api::{Created, OpError, Registry, Risk, Session, TypedOp};
-use gustave_document::{ObjectState, Value};
+use gustave_document::{Fault, ObjectState, Value, codes};
 use gustave_math::Point2;
 use gustave_sketch::{
     ArcId, CircleId, CircularId, Constraint, ConstraintId, EntityId, EntityKind, LineId, PointId,
@@ -305,23 +305,32 @@ pub fn measured_text(v: f64, angular: bool) -> String {
 
 fn placement(s: &Sketch, c: &Constraint, at: [f64; 2]) -> Result<Value, OpError> {
     if !(at[0].is_finite() && at[1].is_finite()) {
-        return Err(OpError::Failed("non-finite dimension position".into()));
+        return Err(OpError::failed("non-finite dimension position"));
     }
     let anchor = s
         .dimension_anchor(c)
-        .ok_or_else(|| OpError::Failed("this dimension has no anchor".into()))?;
+        .ok_or_else(|| OpError::failed("this dimension has no anchor"))?;
     Ok(Value::Json(json!([
         round6(at[0] - anchor.x),
         round6(at[1] - anchor.y)
     ])))
 }
 
-/// Error of a dimension already determined by the other constraints.
-fn over_constrained(detail: &str) -> OpError {
-    OpError::Failed(format!(
+/// Error of a dimension already determined by the other constraints
+/// ([`codes::SKETCH_OVER_CONSTRAINED`]; the parameters of `cause`, when given, are kept).
+fn over_constrained(detail: &str, cause: Option<Fault>) -> OpError {
+    let message = format!(
         "over-constrained: this dimension is already determined by the other constraints \
          ({detail}); pass \"driven\": true to add it as a driven (reference) dimension"
-    ))
+    );
+    OpError::Failed(match cause {
+        Some(f) => Fault {
+            code: codes::SKETCH_OVER_CONSTRAINED.into(),
+            message,
+            ..f
+        },
+        None => Fault::new(codes::SKETCH_OVER_CONSTRAINED, message),
+    })
 }
 
 /// Checks that adding the driving dimension `c` (property `key` = `value`) keeps the sketch
@@ -342,7 +351,7 @@ fn check_driving(
         .doc
         .get(id)
         .cloned()
-        .ok_or_else(|| OpError::Failed("sketch vanished".into()))?;
+        .ok_or_else(|| OpError::failed("sketch vanished"))?;
     let mut before = sketch.clone();
     let r0 = solve_checked(&mut before, &object, |v| eval_in(&s.doc, v))
         .map(|(r, _)| dependencies(&r))
@@ -358,9 +367,12 @@ fn check_driving(
     let mut obj = object.clone();
     obj.props.insert(format!("dim_{}", cid.0), value.clone());
     match solve_checked(&mut trial, &obj, |v| eval_in(&s.doc, v)) {
-        Err(m) if m.contains("conflicting") => Err(over_constrained(&m)),
-        Err(m) => Err(OpError::Failed(m)),
-        Ok((r, _)) if dependencies(&r) > r0 => Err(over_constrained("redundant")),
+        Err(f) if f.is(codes::SKETCH_OVER_CONSTRAINED) => {
+            let detail = f.message.clone();
+            Err(over_constrained(&detail, Some(f)))
+        }
+        Err(m) => Err(OpError::failed(m)),
+        Ok((r, _)) if dependencies(&r) > r0 => Err(over_constrained("redundant", None)),
         Ok(_) => Ok(()),
     }
 }
@@ -368,16 +380,13 @@ fn check_driving(
 fn dimension(s: &mut Session, p: DimensionParams) -> Result<DimensionResult, OpError> {
     s.doc.recompute(&s.features);
     let (_, sketch) = sketch_obj(s, &p.sketch)?;
-    let mut c =
-        infer_dimension(&sketch, &p.entities, p.kind).map_err(|m| OpError::InvalidParams {
-            op: "sketch.dimension".into(),
-            message: m,
-        })?;
+    let mut c = infer_dimension(&sketch, &p.entities, p.kind)
+        .map_err(|m| OpError::invalid("sketch.dimension", m))?;
     let measured = sketch
         .measure(&c)
-        .ok_or_else(|| OpError::Failed("cannot measure this dimension".into()))?;
+        .ok_or_else(|| OpError::failed("cannot measure this dimension"))?;
     if matches!(c, Constraint::Radius { .. } | Constraint::Diameter { .. }) && measured <= 0.0 {
-        return Err(OpError::Failed("degenerate circle".into()));
+        return Err(OpError::failed("degenerate circle"));
     }
     let angular = c.is_angular();
     if let Some(v) = gustave_sketch_value_mut(&mut c) {
@@ -388,10 +397,10 @@ fn dimension(s: &mut Session, p: DimensionParams) -> Result<DimensionResult, OpE
         _ => measured_text(measured, angular),
     };
     if p.value.is_some() && p.driven {
-        return Err(OpError::InvalidParams {
-            op: "sketch.dimension".into(),
-            message: "a driven dimension takes no value (it is measured)".into(),
-        });
+        return Err(OpError::invalid(
+            "sketch.dimension",
+            "a driven dimension takes no value (it is measured)",
+        ));
     }
     if !p.driven {
         check_driving(s, &p.sketch, &sketch, &c, &dim_value(&text), None)?;
@@ -736,23 +745,18 @@ fn deletion_set(s: &Sketch, ids: &[u32]) -> Result<BTreeSet<u32>, String> {
 
 fn delete(s: &mut Session, p: DeleteParams) -> Result<DeleteResult, OpError> {
     if p.entities.is_empty() && p.constraints.is_empty() {
-        return Err(OpError::InvalidParams {
-            op: "sketch.delete".into(),
-            message: "nothing to delete".into(),
-        });
+        return Err(OpError::invalid("sketch.delete", "nothing to delete"));
     }
     s.doc.recompute(&s.features);
     let (_, sketch) = sketch_obj(s, &p.sketch)?;
-    let set = deletion_set(&sketch, &p.entities).map_err(|m| OpError::InvalidParams {
-        op: "sketch.delete".into(),
-        message: m,
-    })?;
+    let set =
+        deletion_set(&sketch, &p.entities).map_err(|m| OpError::invalid("sketch.delete", m))?;
     for c in &p.constraints {
         if sketch.constraint(ConstraintId(*c)).is_none() {
-            return Err(OpError::InvalidParams {
-                op: "sketch.delete".into(),
-                message: format!("no constraint {c}"),
-            });
+            return Err(OpError::invalid(
+                "sketch.delete",
+                format!("no constraint {c}"),
+            ));
         }
     }
     let label = "Delete";
@@ -791,17 +795,16 @@ fn set_driven(s: &mut Session, p: SetDrivenParams) -> Result<serde_json::Value, 
     let c = sketch
         .constraint(cid)
         .cloned()
-        .ok_or_else(|| OpError::Failed(format!("no constraint {}", p.constraint)))?;
-    constraint_dimension(&c)
-        .ok_or_else(|| OpError::Failed("not a dimensional constraint".into()))?;
+        .ok_or_else(|| OpError::failed(format!("no constraint {}", p.constraint)))?;
+    constraint_dimension(&c).ok_or_else(|| OpError::failed("not a dimensional constraint"))?;
     let angular = c.is_angular();
     let key = format!("dim_{}", p.constraint);
     if p.driven {
         if p.value.is_some() {
-            return Err(OpError::InvalidParams {
-                op: "sketch.set_driven".into(),
-                message: "a driven dimension takes no value (it is measured)".into(),
-            });
+            return Err(OpError::invalid(
+                "sketch.set_driven",
+                "a driven dimension takes no value (it is measured)",
+            ));
         }
         edit(s, &p.sketch, "Driven dimension", |sk_, props| {
             sk_.set_driven(cid, true).map_err(sk)?;
@@ -828,11 +831,8 @@ fn set_driven(s: &mut Session, p: SetDrivenParams) -> Result<serde_json::Value, 
 fn constrain(s: &mut Session, p: ConstrainParams) -> Result<serde_json::Value, OpError> {
     s.doc.recompute(&s.features);
     let (_, sketch) = sketch_obj(s, &p.sketch)?;
-    let list =
-        constraints_for(&sketch, p.kind, &p.entities).map_err(|m| OpError::InvalidParams {
-            op: "sketch.constrain".into(),
-            message: m,
-        })?;
+    let list = constraints_for(&sketch, p.kind, &p.entities)
+        .map_err(|m| OpError::invalid("sketch.constrain", m))?;
     let to_add = list.clone();
     check_solvable(s, &p.sketch, &[], |sk_| {
         for c in to_add {
@@ -854,9 +854,9 @@ fn place(s: &mut Session, p: PlaceParams) -> Result<(), OpError> {
     let c = sketch
         .constraint(ConstraintId(p.constraint))
         .cloned()
-        .ok_or_else(|| OpError::Failed(format!("no constraint {}", p.constraint)))?;
+        .ok_or_else(|| OpError::failed(format!("no constraint {}", p.constraint)))?;
     if c.value().is_none() {
-        return Err(OpError::Failed("not a dimension".into()));
+        return Err(OpError::failed("not a dimension"));
     }
     // Position relative to the solved geometry (what the user sees).
     let solved = crate::sketch_draw::sketch_of(&s.doc, &p.sketch).unwrap_or(sketch);
@@ -1067,7 +1067,7 @@ mod tests {
                 ExecOptions::default(),
             )
             .expect_err("redundant");
-        assert!(err.to_string().contains("over-constrained"), "{err}");
+        assert!(err.is(codes::SKETCH_OVER_CONSTRAINED), "{err}");
         assert_eq!(s.doc, before);
         let res = run(
             &r,
@@ -1079,10 +1079,7 @@ mod tests {
         // The driven dimension follows a change of the driving one.
         let c = res["constraint"].as_u64().expect("id");
         let st = run(&r, &mut s, "sketch.status", json!({"sketch": "S"}));
-        assert!(
-            !st["status"].as_str().expect("status").starts_with("over"),
-            "{st}"
-        );
+        assert_ne!(st["status_code"], "over_constrained", "{st}");
         let ids: Vec<u64> = st["constraints"]
             .as_array()
             .expect("list")
@@ -1119,7 +1116,7 @@ mod tests {
                 ExecOptions::default(),
             )
             .expect_err("redundant");
-        assert!(err.to_string().contains("over-constrained"), "{err}");
+        assert!(err.is(codes::SKETCH_OVER_CONSTRAINED), "{err}");
     }
 
     #[test]
@@ -1232,7 +1229,7 @@ mod tests {
                 ExecOptions::default(),
             )
             .expect_err("conflict");
-        assert!(err.to_string().contains("would not solve"), "{err}");
+        assert!(err.is(codes::SKETCH_WOULD_BREAK), "{err}");
         assert_eq!(s.doc, before);
         run(
             &r,

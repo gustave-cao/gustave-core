@@ -26,7 +26,7 @@ use serde_json::json;
 const PARAMETER: &str = "core.parameter";
 
 fn fail(m: impl Into<String>) -> OpError {
-    OpError::Failed(m.into())
+    OpError::failed(m.into())
 }
 
 #[derive(Deserialize, JsonSchema)]

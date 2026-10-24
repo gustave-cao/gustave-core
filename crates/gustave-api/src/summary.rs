@@ -17,8 +17,8 @@ pub struct DocumentSummary {
     pub parameters: Vec<ParameterSummary>,
     /// Every object with its state.
     pub objects: Vec<ObjectSummary>,
-    /// Objects in error: `(name, message)`.
-    pub errors: Vec<(String, String)>,
+    /// Objects in error: `(name, fault)` (code, parameters, English message).
+    pub errors: Vec<(String, gustave_document::Fault)>,
     /// Rollback bar of the construction tree.
     pub rollback: RollbackSummary,
 }

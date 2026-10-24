@@ -2,7 +2,7 @@
 //! problems in plain language.
 
 use gustave_api::{ExecOptions, Policy, Registry, Session, default_registry};
-use gustave_document::Document;
+use gustave_document::{Document, codes};
 use serde_json::{Value as J, json};
 
 fn session() -> Session {
@@ -16,9 +16,14 @@ fn run(r: &Registry, s: &mut Session, op: &str, p: J) -> J {
 }
 
 fn fails(r: &Registry, s: &mut Session, op: &str, p: J) -> String {
+    fails_with(r, s, op, p).to_string()
+}
+
+/// The error itself, to test its code (ADR-0021: never decide on the text).
+fn fails_with(r: &Registry, s: &mut Session, op: &str, p: J) -> gustave_api::OpError {
     match r.execute(s, op, p, ExecOptions::default()) {
         Ok(res) => panic!("{op} should fail: {}", res.result),
-        Err(e) => e.to_string(),
+        Err(e) => e,
     }
 }
 
@@ -167,13 +172,14 @@ fn rename_rewrites_every_expression_in_one_step() {
     );
     assert_eq!(ev["value"], "43 mm");
     // A name already used is refused.
-    let e = fails(
+    let e = fails_with(
         &r,
         &mut s,
         "core.parameter.rename",
         json!({"name": "length", "new_name": "half"}),
     );
-    assert!(e.contains("already used"), "{e}");
+    assert!(e.is(codes::DOC_DUPLICATE_NAME), "{e}");
+    assert_eq!(e.fault().param_str("name"), Some("half"), "{e}");
 }
 
 // R-012 : les mots du langage d'expression (unités, constantes, fonctions) sont refusés
@@ -185,27 +191,28 @@ fn reserved_names_are_refused_and_nothing_changes() {
     setup(&r, &mut s);
     let n = s.doc.undo_labels().len();
     for bad in ["pi", "mm", "in", "deg", "sin", "true"] {
-        let e = fails(
+        let e = fails_with(
             &r,
             &mut s,
             "core.parameter.rename",
             json!({"name": "L", "new_name": bad}),
         );
-        assert!(e.contains("invalid name"), "{bad}: {e}");
-        let e = fails(
+        assert!(e.is(codes::DOC_INVALID_NAME), "{bad}: {e}");
+        let e = fails_with(
             &r,
             &mut s,
             "core.parameter.set",
             json!({"name": bad, "value": "5 mm"}),
         );
-        assert!(e.contains("invalid name"), "{bad}: {e}");
-        let e = fails(
+        assert!(e.is(codes::DOC_INVALID_NAME), "{bad}: {e}");
+        let e = fails_with(
             &r,
             &mut s,
             "core.object.rename",
             json!({"object": "Box1", "name": bad}),
         );
-        assert!(e.contains("invalid name"), "{bad}: {e}");
+        assert!(e.is(codes::DOC_INVALID_NAME), "{bad}: {e}");
+        assert_eq!(e.fault().param_str("name"), Some(bad), "{e}");
     }
     assert_eq!(s.doc.undo_labels().len(), n);
     let half = s.doc.by_name("half").expect("half");

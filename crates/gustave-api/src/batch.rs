@@ -58,10 +58,7 @@ pub(crate) struct BatchResult {
 }
 
 fn invalid(message: String) -> OpError {
-    OpError::InvalidParams {
-        op: BATCH_OP.into(),
-        message,
-    }
+    OpError::invalid(BATCH_OP, message)
 }
 
 pub(crate) fn parse(params: &serde_json::Value) -> Result<BatchParams, OpError> {
@@ -136,11 +133,22 @@ fn substitute(
 
 fn step_error(i: usize, op: &str, e: OpError) -> OpError {
     match e {
-        OpError::InvalidParams { message, .. } => invalid(format!("step {i} (`{op}`): {message}")),
+        // Le code de l'étape est gardé (ADR-0021) ; le message dit quelle étape.
+        OpError::InvalidParams { fault, .. } => OpError::InvalidParams {
+            op: BATCH_OP.into(),
+            fault: fault
+                .prefixed(&format!("step {i} (`{op}`): "))
+                .with("step", i)
+                .with("step_op", op),
+        },
         OpError::PermissionDenied { .. } | OpError::UnknownOperation(_) => e,
-        other => OpError::Failed(format!(
-            "step {i} (`{op}`) failed, nothing applied: {other}"
-        )),
+        other => OpError::Failed(
+            other
+                .fault()
+                .prefixed(&format!("step {i} (`{op}`) failed, nothing applied: "))
+                .with("step", i)
+                .with("step_op", op),
+        ),
     }
 }
 
@@ -200,5 +208,5 @@ pub(crate) fn run(
         steps: results,
         created,
     })
-    .map_err(|e| OpError::Failed(e.to_string()))
+    .map_err(|e| OpError::failed(e.to_string()))
 }

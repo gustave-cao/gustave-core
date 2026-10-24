@@ -1,7 +1,7 @@
 use crate::batch::BATCH_OP;
 use crate::created::{Created, collect_created};
 use crate::session::{AuditEntry, Session};
-use gustave_document::CancelToken;
+use gustave_document::{CancelToken, Fault, codes};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -53,18 +53,23 @@ pub struct OperationSpec {
 }
 
 /// Operation errors.
+///
+/// Decide on [`OpError::code`] (and the parameters of [`OpError::fault`]), never on the
+/// text (ADR-0021): the English message is for logs, the command line and language
+/// models, and may be reworded or translated at any time.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum OpError {
     /// Unknown operation id.
     #[error("unknown operation `{0}`")]
     UnknownOperation(String),
     /// Invalid parameters.
-    #[error("invalid parameters for `{op}`: {message}")]
+    #[error("invalid parameters for `{op}`: {fault}")]
     InvalidParams {
         /// Operation id.
         op: String,
-        /// Description.
-        message: String,
+        /// What is wrong: code ([`codes::OP_INVALID_PARAMS`] when nothing more
+        /// specific), parameters and English description.
+        fault: Fault,
     },
     /// Operation needs confirmation under the current policy.
     #[error("operation `{op}` ({risk:?}) requires confirmation under the current policy")]
@@ -85,9 +90,10 @@ pub enum OpError {
         /// Offending value.
         detail: String,
     },
-    /// The operation failed.
+    /// The operation failed: code ([`codes::GENERIC`] when nothing more specific),
+    /// parameters and English description.
     #[error("{0}")]
-    Failed(String),
+    Failed(Fault),
     /// A cancellable dry run was cancelled before it finished
     /// ([`Registry::preview_cancellable`]): a newer request superseded it. Nothing was
     /// applied.
@@ -95,9 +101,86 @@ pub enum OpError {
     Cancelled(String),
 }
 
+impl OpError {
+    /// A failure without a specific code (or with the code of a [`Fault`] passed in).
+    pub fn failed(e: impl Into<Fault>) -> Self {
+        OpError::Failed(e.into())
+    }
+
+    /// A failure with a stable code (see [`gustave_document::codes`] and the codes of
+    /// each application).
+    pub fn coded(code: &str, message: impl Into<String>) -> Self {
+        OpError::Failed(Fault::new(code, message))
+    }
+
+    /// Invalid parameters of `op`, without a specific code
+    /// ([`codes::OP_INVALID_PARAMS`]).
+    pub fn invalid(op: impl Into<String>, message: impl Into<String>) -> Self {
+        OpError::InvalidParams {
+            op: op.into(),
+            fault: Fault::new(codes::OP_INVALID_PARAMS, message),
+        }
+    }
+
+    /// Stable code of the error (ADR-0021): `op.unknown`, `op.permission_denied`,
+    /// `op.out_of_scope`, `op.cancelled`, or the code of the carried [`Fault`].
+    pub fn code(&self) -> &str {
+        match self {
+            OpError::UnknownOperation(_) => codes::OP_UNKNOWN,
+            OpError::InvalidParams { fault, .. } | OpError::Failed(fault) => &fault.code,
+            OpError::PermissionDenied { .. } => codes::OP_PERMISSION_DENIED,
+            OpError::OutOfScope { .. } => codes::OP_OUT_OF_SCOPE,
+            OpError::Cancelled(_) => codes::OP_CANCELLED,
+        }
+    }
+
+    /// `true` when the error has this code.
+    pub fn is(&self, code: &str) -> bool {
+        self.code() == code
+    }
+
+    /// Structured view of the error, for an interface to word its own text: the code,
+    /// the parameters (with `op` when the error names the operation) and the English
+    /// message ([`std::fmt::Display`]).
+    pub fn fault(&self) -> Fault {
+        let message = self.to_string();
+        match self {
+            OpError::UnknownOperation(op) | OpError::Cancelled(op) => {
+                Fault::new(self.code(), message).with("op", op.as_str())
+            }
+            OpError::InvalidParams { op, fault } => Fault {
+                message,
+                ..fault.clone()
+            }
+            .with("op", op.as_str()),
+            OpError::PermissionDenied { op, risk } => Fault::new(self.code(), message)
+                .with("op", op.as_str())
+                .with("risk", serde_json::to_value(risk).unwrap_or_default()),
+            OpError::OutOfScope {
+                op,
+                violation,
+                detail,
+            } => Fault::new(self.code(), message)
+                .with("op", op.as_str())
+                .with(
+                    "violation",
+                    serde_json::to_value(violation).unwrap_or_default(),
+                )
+                .with("detail", detail.as_str()),
+            OpError::Failed(fault) => fault.clone(),
+        }
+    }
+}
+
 impl From<gustave_document::DocError> for OpError {
     fn from(e: gustave_document::DocError) -> Self {
-        OpError::Failed(e.to_string())
+        OpError::Failed(e.fault())
+    }
+}
+
+impl From<Fault> for OpError {
+    fn from(f: Fault) -> Self {
+        OpError::Failed(f)
     }
 }
 
@@ -178,12 +261,10 @@ where
         } else {
             params
         };
-        let p: P = serde_json::from_value(params).map_err(|e| OpError::InvalidParams {
-            op: self.spec.id.clone(),
-            message: e.to_string(),
-        })?;
+        let p: P = serde_json::from_value(params)
+            .map_err(|e| OpError::invalid(self.spec.id.clone(), e.to_string()))?;
         let r = (self.handler)(session, p)?;
-        serde_json::to_value(r).map_err(|e| OpError::Failed(e.to_string()))
+        serde_json::to_value(r).map_err(|e| OpError::failed(e.to_string()))
     }
 }
 
@@ -207,8 +288,9 @@ pub struct ExecResult {
     pub changes: Vec<String>,
     /// `true` if nothing was kept.
     pub dry_run: bool,
-    /// Recompute errors after the operation: `(object, message)`.
-    pub errors: Vec<(String, String)>,
+    /// Recompute errors after the operation: `(object, fault)` (code, parameters,
+    /// English message; ADR-0021).
+    pub errors: Vec<(String, Fault)>,
     /// What the operation created: the `created` field of its result, completed with the
     /// document objects that appeared (see [`Created`]).
     pub created: Vec<Created>,

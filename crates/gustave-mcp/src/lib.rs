@@ -230,7 +230,12 @@ impl McpServer {
                 "`{op}` is a {risk:?} operation and is not allowed by the user's current policy. \
                  Ask the user to perform it or to restart the server with a more permissive profile."
             )),
-            Err(e) => tool_error(&e.to_string()),
+            // Code et paramètres stables à côté du texte (ADR-0021).
+            Err(e) => {
+                let mut v = tool_error(&e.to_string());
+                v["structuredContent"] = json!({"error": e.fault()});
+                v
+            }
         })
     }
 
@@ -490,6 +495,29 @@ mod tests {
         assert_eq!(r["result"]["isError"], true);
         assert!(s.session().doc.is_empty());
         assert_eq!(s.session().audit.len(), 1);
+    }
+
+    /// A failed tool call carries the stable code of the error next to its text
+    /// (ADR-0021).
+    #[test]
+    fn tool_errors_carry_their_code() {
+        let (mut s, _) = server(Policy::READ_ONLY);
+        let r = call(
+            &mut s,
+            1,
+            "tools/call",
+            json!({"name": "core_object_get", "arguments": {"object": "Nope"}}),
+        );
+        assert_eq!(r["result"]["isError"], true);
+        assert_eq!(
+            r["result"]["structuredContent"]["error"]["code"],
+            gustave_document::codes::DOC_NAME_NOT_FOUND,
+            "{r}"
+        );
+        assert_eq!(
+            r["result"]["structuredContent"]["error"]["params"]["name"],
+            "Nope"
+        );
     }
 
     #[test]

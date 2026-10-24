@@ -1,5 +1,5 @@
 use crate::feature::evaluate_generic;
-use crate::{Document, EvalContext, FeatureRegistry, ObjectId, ObjectState};
+use crate::{Document, EvalContext, Fault, FeatureRegistry, ObjectId, ObjectState, codes};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -38,8 +38,9 @@ impl CancelToken {
 pub struct RecomputeReport {
     /// Number of objects evaluated.
     pub evaluated: usize,
-    /// Objects in error or blocked: `(name, message)`.
-    pub errors: Vec<(String, String)>,
+    /// Objects in error or blocked: `(name, fault)` (decide on the fault's code, never
+    /// on its message).
+    pub errors: Vec<(String, Fault)>,
     /// Per-object evaluation time in microseconds: `(name, µs)` (rebuild profiler).
     pub timings_us: Vec<(String, u128)>,
     /// Total time in microseconds.
@@ -142,9 +143,13 @@ impl Document {
                 .filter_map(|id| self.get(*id).map(|o| o.name.clone()))
                 .collect();
             names.sort();
-            let msg = format!("dependency cycle between {}", names.join(", "));
+            let fault = Fault::new(
+                codes::OBJECT_CYCLE,
+                format!("dependency cycle between {}", names.join(", ")),
+            )
+            .with("names", names);
             for id in &cyclic {
-                self.states.insert(*id, ObjectState::Error(msg.clone()));
+                self.states.insert(*id, ObjectState::Error(fault.clone()));
                 self.outputs.remove(id);
             }
         }
@@ -177,12 +182,24 @@ impl Document {
                     (ObjectState::Ok, None)
                 } else if let Some(name) = rolled_input {
                     (
-                        ObjectState::Blocked(format!("input `{name}` is below the rollback bar")),
+                        ObjectState::Blocked(
+                            Fault::new(
+                                codes::OBJECT_BLOCKED_ROLLBACK,
+                                format!("input `{name}` is below the rollback bar"),
+                            )
+                            .with("input", name),
+                        ),
                         None,
                     )
                 } else if let Some(name) = failed_input {
                     (
-                        ObjectState::Blocked(format!("input `{name}` is in error")),
+                        ObjectState::Blocked(
+                            Fault::new(
+                                codes::OBJECT_BLOCKED_INPUT,
+                                format!("input `{name}` is in error"),
+                            )
+                            .with("input", name),
+                        ),
                         None,
                     )
                 } else {

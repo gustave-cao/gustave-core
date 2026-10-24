@@ -6,12 +6,14 @@
 //!   the last solution so that solving moves things minimally);
 //! - `dim_<n>` (`expr` or `quantity`): value of dimensional constraint `n`.
 //!
-//! Outputs: `status`, `dof`, `converged`, `max_residual`, `solved` (json) and the evaluated
-//! value of every `dim_<n>`.
+//! Outputs: `status` (English text), `status_code` (stable: `fully_constrained`,
+//! `under_constrained`, `over_constrained`; decide on it, never on `status`, ADR-0021),
+//! `dof`, `converged`, `max_residual`, `solved` (json) and the evaluated value of every
+//! `dim_<n>`.
 
 use gustave_api::{Created, OpError, Registry, Risk, Session, TypedOp};
 use gustave_document::{
-    DocError, EvalContext, Feature, Object, ObjectId, Outputs, Transaction, Value,
+    DocError, EvalContext, Fault, Feature, Object, ObjectId, Outputs, Transaction, Value, codes,
 };
 use gustave_math::Point2;
 use gustave_sketch::{Constraint, ConstraintId, PointId, Sketch, SketchStatus, SolveReport};
@@ -58,7 +60,7 @@ pub(crate) fn apply_dimensions(
     sketch: &mut Sketch,
     o: &Object,
     mut eval: impl FnMut(&Value) -> Result<Value, String>,
-) -> Result<Vec<(String, Value)>, String> {
+) -> Result<Vec<(String, Value)>, Fault> {
     let mut out = Vec::new();
     for (k, v) in &o.props {
         let Some(n) = k.strip_prefix("dim_") else {
@@ -81,7 +83,13 @@ pub(crate) fn apply_dimensions(
             .as_quantity()
             .ok_or_else(|| format!("{k}: not a quantity"))?;
         if q.dimension() != expected && !q.dimension().is_none() {
-            return Err(format!("{k}: expected {expected}, got {}", q.dimension()));
+            return Err(Fault::new(
+                codes::SKETCH_DIMENSION_UNITS,
+                format!("{k}: expected {expected}, got {}", q.dimension()),
+            )
+            .with("key", k.as_str())
+            .with("expected", expected.to_string())
+            .with("got", q.dimension().to_string()));
         }
         // Règle unique (R-010) : un résultat sans unité est en mm pour une longueur et en
         // **degrés** pour un angle (`90/2`, un paramètre `a = 45`), jamais en radians.
@@ -93,15 +101,20 @@ pub(crate) fn apply_dimensions(
         // Angle entre deux droites : 0 < a < 180° (R-011). 0° et 180° sont des
         // parallélismes ; au-delà, la même forme aurait deux valeurs.
         if matches!(c, Constraint::Angle { .. }) && !(base > 0.0 && base < std::f64::consts::PI) {
-            return Err(format!(
-                "{k}: an angle between two lines must lie strictly between 0 and 180 deg, \
-                 got {:.2} deg (use a parallel constraint for 0 or 180 deg)",
-                base.to_degrees()
-            ));
+            return Err(Fault::new(
+                codes::SKETCH_ANGLE_RANGE,
+                format!(
+                    "{k}: an angle between two lines must lie strictly between 0 and 180 deg, \
+                     got {:.2} deg (use a parallel constraint for 0 or 180 deg)",
+                    base.to_degrees()
+                ),
+            )
+            .with("key", k.as_str())
+            .with("value_deg", base.to_degrees()));
         }
         sketch
             .set_dimension(id, base)
-            .map_err(|e| format!("{k}: {e}"))?;
+            .map_err(|e| Fault::new(e.code(), format!("{k}: {e}")).with("key", k.as_str()))?;
         out.push((
             k.clone(),
             Value::Quantity(Quantity::from_base(base, expected)),
@@ -118,11 +131,15 @@ impl Feature for SketchFeature {
         KIND
     }
 
-    fn evaluate(&self, ctx: &EvalContext<'_>, object: &Object) -> Result<Outputs, String> {
+    fn evaluate(&self, ctx: &EvalContext<'_>, object: &Object) -> Result<Outputs, Fault> {
         let mut sketch = load_sketch(object)?;
         let (report, dims) = solve_checked(&mut sketch, object, |v| ctx.eval_value(v))?;
         let mut out = Outputs::new();
         out.insert("status".into(), Value::Text(status_text(&report)));
+        out.insert(
+            "status_code".into(),
+            Value::Text(report.status.code().into()),
+        );
         out.insert("dof".into(), Value::Int(report.dof as i64));
         out.insert("converged".into(), Value::Bool(report.converged));
         out.insert("max_residual".into(), Value::Real(report.max_residual));
@@ -158,24 +175,48 @@ pub(crate) fn solve_checked(
     sketch: &mut Sketch,
     object: &Object,
     eval: impl FnMut(&Value) -> Result<Value, String>,
-) -> Result<(SolveReport, Vec<(String, Value)>), String> {
+) -> Result<(SolveReport, Vec<(String, Value)>), Fault> {
     let dims = apply_dimensions(sketch, object, eval)?;
     let report = sketch.solve();
-    if let SketchStatus::OverConstrained { conflicting, .. } = &report.status {
+    if let SketchStatus::OverConstrained {
+        conflicting,
+        redundant,
+    } = &report.status
+    {
         if !conflicting.is_empty() {
-            return Err(format!(
-                "conflicting constraints {conflicting:?}: {}",
-                status_text(&report)
+            return Err(over_constrained_fault(
+                format!(
+                    "conflicting constraints {conflicting:?}: {}",
+                    status_text(&report)
+                ),
+                redundant,
+                conflicting,
             ));
         }
     }
     if !report.converged {
-        return Err(format!(
-            "sketch did not converge (max residual {:.3e})",
-            report.max_residual
-        ));
+        return Err(Fault::new(
+            codes::SKETCH_NOT_SOLVED,
+            format!(
+                "sketch did not converge (max residual {:.3e})",
+                report.max_residual
+            ),
+        )
+        .with("max_residual", report.max_residual));
     }
     Ok((report, dims))
+}
+
+/// [`codes::SKETCH_OVER_CONSTRAINED`] fault with the constraint ids as parameters.
+pub(crate) fn over_constrained_fault(
+    message: String,
+    redundant: &[ConstraintId],
+    conflicting: &[ConstraintId],
+) -> Fault {
+    let ids = |v: &[ConstraintId]| v.iter().map(|c| c.0).collect::<Vec<_>>();
+    Fault::new(codes::SKETCH_OVER_CONSTRAINED, message)
+        .with("redundant", ids(redundant))
+        .with("conflicting", ids(conflicting))
 }
 
 /// Evaluates a property outside of a recompute pass (expressions against the last
@@ -210,20 +251,18 @@ pub fn sketch_created(before: &Sketch, after: &Sketch, sketch_name: &str) -> Vec
 
 pub(crate) fn length(v: &serde_json::Value) -> Result<f64, OpError> {
     match v {
-        serde_json::Value::Number(n) => n
-            .as_f64()
-            .ok_or_else(|| OpError::Failed("bad number".into())),
+        serde_json::Value::Number(n) => n.as_f64().ok_or_else(|| OpError::failed("bad number")),
         serde_json::Value::String(s) => {
             let q: Quantity = s
                 .parse()
-                .map_err(|e: gustave_units::UnitError| OpError::Failed(e.to_string()))?;
+                .map_err(|e: gustave_units::UnitError| OpError::failed(e.to_string()))?;
             if q.dimension() != Dimension::LENGTH && !q.dimension().is_none() {
-                return Err(OpError::Failed(format!("`{s}` is not a length")));
+                return Err(OpError::failed(format!("`{s}` is not a length")));
             }
             Ok(q.base_value())
         }
-        _ => Err(OpError::Failed(
-            "expected a number (mm) or a length like \"12 mm\"".into(),
+        _ => Err(OpError::failed(
+            "expected a number (mm) or a length like \"12 mm\"",
         )),
     }
 }
@@ -231,12 +270,12 @@ pub(crate) fn length(v: &serde_json::Value) -> Result<f64, OpError> {
 pub(crate) fn sketch_obj(s: &Session, name: &str) -> Result<(ObjectId, Sketch), OpError> {
     let o = s.doc.resolve(name)?;
     if o.kind != KIND {
-        return Err(OpError::Failed(format!(
+        return Err(OpError::failed(format!(
             "`{name}` is a {}, not a sketch",
             o.kind
         )));
     }
-    Ok((o.id, load_sketch(o).map_err(OpError::Failed)?))
+    Ok((o.id, load_sketch(o).map_err(OpError::failed)?))
 }
 
 /// Re-solves with current dimension values (to keep stored geometry near the solution)
@@ -300,7 +339,7 @@ pub(crate) fn check_solvable(
         .doc
         .get(id)
         .cloned()
-        .ok_or_else(|| OpError::Failed("sketch vanished".into()))?;
+        .ok_or_else(|| OpError::failed("sketch vanished"))?;
     for (k, v) in props {
         match v {
             Some(v) => {
@@ -313,7 +352,7 @@ pub(crate) fn check_solvable(
     }
     solve_checked(&mut sketch, &object, |v| eval_in(&s.doc, v))
         .map(|_| ())
-        .map_err(|m| OpError::Failed(format!("the sketch would not solve: {m}")))
+        .map_err(|m| would_break(format!("the sketch would not solve: {m}"), m))
 }
 
 /// Source text of a dimension value: a plain number gets the unit of the dimension
@@ -337,7 +376,44 @@ pub(crate) fn dim_value(v: &str) -> Value {
 }
 
 pub(crate) fn sk(e: gustave_sketch::SketchError) -> OpError {
-    OpError::Failed(e.to_string())
+    OpError::Failed(sketch_fault(&e))
+}
+
+/// A sketch editing error as a [`Fault`]: its stable code (`sketch.*`, ADR-0021), the ids
+/// it names and its English message.
+pub fn sketch_fault(e: &gustave_sketch::SketchError) -> Fault {
+    use gustave_sketch::SketchError as E;
+    let f = Fault::new(e.code(), e.to_string());
+    match e {
+        E::UnknownEntity(id) => f.with("entity", id.0),
+        E::WrongEntityKind { entity, expected } => {
+            f.with("entity", entity.0).with("expected", *expected)
+        }
+        E::UnknownConstraint(id) | E::NotADimension(id) => f.with("constraint", id.0),
+        E::UnknownParam(id) => f.with("param", id.0),
+        E::EntityInUse { entity, used_by } => f.with("entity", entity.0).with("used_by", used_by.0),
+        E::InvalidValue(v) => f.with("value", *v),
+        E::Degenerate(_) | E::NonFinite => f,
+    }
+}
+
+/// Error of a change refused because the sketch would no longer solve: a solver fault
+/// (conflict, no convergence) becomes [`codes::SKETCH_WOULD_BREAK`] (the solver code is
+/// kept as parameter `cause`); any other fault (bad dimension value…) keeps its own code
+/// and parameters, with `message`.
+pub(crate) fn would_break(message: String, cause: Fault) -> OpError {
+    if cause.is(codes::SKETCH_OVER_CONSTRAINED) || cause.is(codes::SKETCH_NOT_SOLVED) {
+        OpError::Failed(
+            Fault::new(codes::SKETCH_WOULD_BREAK, message)
+                .with("cause", cause.code.as_str())
+                .with(
+                    "cause_params",
+                    serde_json::to_value(&cause.params).unwrap_or_default(),
+                ),
+        )
+    } else {
+        OpError::Failed(Fault { message, ..cause })
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -503,7 +579,11 @@ struct SketchParam {
 
 #[derive(Serialize, JsonSchema)]
 struct Status {
+    /// English status text (for humans and logs).
     status: String,
+    /// Stable status code: `fully_constrained`, `under_constrained` or
+    /// `over_constrained` (ADR-0021: decide on it, never on `status`).
+    status_code: String,
     dof: usize,
     converged: bool,
     entities: Vec<serde_json::Value>,
@@ -537,7 +617,7 @@ pub fn register_sketch_ops(r: &mut Registry) {
                 "sketch".into(),
                 Value::Json(
                     serde_json::to_value(Sketch::new())
-                        .map_err(|e| OpError::Failed(e.to_string()))?,
+                        .map_err(|e| OpError::failed(e.to_string()))?,
                 ),
             );
             let created = vec![Created::object(&o)];
@@ -634,13 +714,13 @@ pub fn register_sketch_ops(r: &mut Registry) {
         ],
         |s, p: ConstraintParams| {
             let c: Constraint = serde_json::from_value(p.constraint)
-                .map_err(|e| OpError::InvalidParams { op: "sketch.add_constraint".into(), message: e.to_string() })?;
+                .map_err(|e| OpError::invalid("sketch.add_constraint", e.to_string()))?;
             let is_dim = constraint_dimension(&c).is_some();
             edit(s, &p.sketch, "Add constraint", |sk_, props| {
                 let id = sk_.add_constraint(c).map_err(sk)?;
                 if let Some(v) = &p.value {
                     if !is_dim {
-                        return Err(OpError::Failed("`value` is only valid for dimensional constraints".into()));
+                        return Err(OpError::failed("`value` is only valid for dimensional constraints"));
                     }
                     props.push((format!("dim_{}", id.0), Some(dim_value(v))));
                 }
@@ -717,12 +797,12 @@ pub fn register_sketch_ops(r: &mut Registry) {
             check_solvable(s, &p.sketch, &[(key.clone(), Some(value.clone()))], |sk_| {
                 let c = sk_
                     .constraint(ConstraintId(p.constraint))
-                    .ok_or_else(|| OpError::Failed(format!("no constraint {}", p.constraint)))?;
+                    .ok_or_else(|| OpError::failed(format!("no constraint {}", p.constraint)))?;
                 if constraint_dimension(c).is_none() {
-                    return Err(OpError::Failed("not a dimensional constraint".into()));
+                    return Err(OpError::failed("not a dimensional constraint"));
                 }
                 if sk_.is_driven(ConstraintId(p.constraint)) {
-                    return Err(OpError::Failed(format!(
+                    return Err(OpError::failed(format!(
                         "dimension {} is a driven (reference) dimension: use sketch.set_driven \
                          with \"driven\": false to drive it",
                         p.constraint
@@ -828,17 +908,17 @@ pub fn register_sketch_ops(r: &mut Registry) {
             s.doc.recompute(&s.features);
             let (id, _) = sketch_obj(s, &p.sketch)?;
             if let gustave_document::ObjectState::Error(m) = s.doc.state(id) {
-                return Err(OpError::Failed(m));
+                return Err(OpError::failed(m));
             }
             let out = s
                 .doc
                 .outputs(id)
-                .ok_or_else(|| OpError::Failed("not evaluated".into()))?;
+                .ok_or_else(|| OpError::failed("not evaluated"))?;
             let solved: Sketch = match out.get("solved") {
                 Some(Value::Json(j)) => {
-                    serde_json::from_value(j.clone()).map_err(|e| OpError::Failed(e.to_string()))?
+                    serde_json::from_value(j.clone()).map_err(|e| OpError::failed(e.to_string()))?
                 }
-                _ => return Err(OpError::Failed("no solution".into())),
+                _ => return Err(OpError::failed("no solution")),
             };
             let entities = solved
                 .entities()
@@ -862,6 +942,7 @@ pub fn register_sketch_ops(r: &mut Registry) {
             };
             Ok(Status {
                 status: text("status").unwrap_or_default(),
+                status_code: text("status_code").unwrap_or_default(),
                 dof: match out.get("dof") {
                     Some(Value::Int(i)) => *i as usize,
                     _ => 0,
@@ -883,6 +964,46 @@ pub fn register_sketch_ops(r: &mut Registry) {
 mod tests {
     use super::*;
     use gustave_api::ExecOptions;
+
+    /// The codes of `gustave-sketch` (which does not depend on the document) are the ones
+    /// listed in `gustave_document::codes` (ADR-0021).
+    #[test]
+    fn sketch_error_codes_are_the_listed_ones() {
+        use gustave_sketch::{EntityId, ParamId, SketchError as E};
+        let cases = [
+            (E::UnknownEntity(EntityId(1)), codes::SKETCH_UNKNOWN_ENTITY),
+            (
+                E::WrongEntityKind {
+                    entity: EntityId(1),
+                    expected: "line",
+                },
+                codes::SKETCH_WRONG_ENTITY_KIND,
+            ),
+            (
+                E::UnknownConstraint(ConstraintId(1)),
+                codes::SKETCH_UNKNOWN_CONSTRAINT,
+            ),
+            (E::UnknownParam(ParamId(1)), codes::SKETCH_UNKNOWN_PARAM),
+            (
+                E::EntityInUse {
+                    entity: EntityId(1),
+                    used_by: EntityId(2),
+                },
+                codes::SKETCH_ENTITY_IN_USE,
+            ),
+            (
+                E::NotADimension(ConstraintId(1)),
+                codes::SKETCH_NOT_A_DIMENSION,
+            ),
+            (E::InvalidValue(-1.0), codes::SKETCH_INVALID_VALUE),
+            (E::Degenerate("x"), codes::SKETCH_DEGENERATE),
+            (E::NonFinite, codes::SKETCH_NON_FINITE),
+        ];
+        for (e, code) in cases {
+            assert_eq!(e.code(), code);
+            assert!(sketch_fault(&e).is(code));
+        }
+    }
 
     fn run(s: &mut Session, r: &Registry, op: &str, p: serde_json::Value) -> serde_json::Value {
         let res = r
@@ -970,16 +1091,21 @@ mod tests {
                 ExecOptions::default(),
             )
             .expect("op runs");
-        assert!(res.errors[0].1.contains("expected mm"), "{:?}", res.errors);
+        assert!(
+            res.errors[0]
+                .1
+                .is(gustave_document::codes::SKETCH_DIMENSION_UNITS),
+            "{:?}",
+            res.errors
+        );
+        assert_eq!(res.errors[0].1.param_str("expected"), Some("mm"));
         let res = r
             .execute(&mut s, "core.check", json!({}), ExecOptions::default())
             .expect("check");
         assert_eq!(res.result["ok"], false);
-        assert!(
-            res.result["errors"][0][1]
-                .as_str()
-                .expect("msg")
-                .contains("expected")
+        assert_eq!(
+            res.result["errors"][0][1]["code"],
+            gustave_document::codes::SKETCH_DIMENSION_UNITS
         );
 
         let mut s = crate::session(gustave_document::Document::new("t"), "test");
@@ -1000,7 +1126,7 @@ mod tests {
                 ExecOptions::default(),
             )
             .expect_err("refused");
-        assert!(err.to_string().contains("shrink it to a point"), "{err}");
+        assert!(err.is(gustave_document::codes::SKETCH_DEGENERATE), "{err}");
     }
 
     #[test]
@@ -1059,12 +1185,7 @@ mod tests {
         );
         assert_eq!(a["points"].as_array().expect("points").len(), 3);
         let st = run(&mut s, &r, "sketch.status", json!({"sketch": "S"}));
-        assert!(
-            st["status"]
-                .as_str()
-                .expect("status")
-                .starts_with("under-constrained")
-        );
+        assert_eq!(st["status_code"], "under_constrained", "{st}");
     }
 
     #[test]
@@ -1092,13 +1213,7 @@ mod tests {
             json!({"sketch": "S", "constraint": {"Distance": {"a": a, "b": b, "value": 1.0}}, "value": "42 mm"}),
         );
         let st = run(&mut s, &r, "sketch.status", json!({"sketch": "S"}));
-        assert!(
-            st["status"]
-                .as_str()
-                .expect("status")
-                .starts_with("under-constrained"),
-            "{st}"
-        );
+        assert_eq!(st["status_code"], "under_constrained", "{st}");
         run(
             &mut s,
             &r,
@@ -1218,7 +1333,10 @@ mod tests {
                         ExecOptions::default(),
                     )
                     .expect_err(bad);
-                assert!(e.to_string().contains("between 0 and 180"), "{bad}: {e}");
+                assert!(
+                    e.is(gustave_document::codes::SKETCH_ANGLE_RANGE),
+                    "{bad}: {e}"
+                );
             }
         }
     }

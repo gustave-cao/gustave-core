@@ -33,7 +33,7 @@ pub use scope::{
 pub use session::{AuditEntry, Policy, Session, origin_allows_coalescing};
 pub use summary::{document_summary, summary_markdown};
 
-pub use gustave_document::CancelToken;
+pub use gustave_document::{CancelToken, Fault, codes};
 
 // Le modèle d'exécution de l'interface (ADR-0017) déplace la session et le registre sur un
 // thread de calcul : on le vérifie à la compilation.

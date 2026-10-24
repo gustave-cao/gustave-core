@@ -379,10 +379,7 @@ pub fn sketch_of(doc: &Document, name: &str) -> Option<Sketch> {
 }
 
 fn invalid(op: &str, message: String) -> OpError {
-    OpError::InvalidParams {
-        op: op.into(),
-        message,
-    }
+    OpError::invalid(op, message)
 }
 
 fn pt(p: &[f64; 2]) -> Point2 {
@@ -492,7 +489,7 @@ fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
     for c in &p.coincident {
         let a = out
             .handle(c.handle)
-            .ok_or_else(|| OpError::Failed(format!("no `{}` handle", c.handle.name())))?;
+            .ok_or_else(|| OpError::failed(format!("no `{}` handle", c.handle.name())))?;
         constraints.push(Constraint::Coincident {
             a: PointId(EntityId(a)),
             b: PointId(EntityId(c.point)),
@@ -523,13 +520,13 @@ fn dimension_constraint(
     let h = |h: Handle| -> Result<PointId, OpError> {
         out.handle(h)
             .map(|id| PointId(EntityId(id)))
-            .ok_or_else(|| OpError::Failed(format!("no `{}` handle", h.name())))
+            .ok_or_else(|| OpError::failed(format!("no `{}` handle", h.name())))
     };
     let first = || -> Result<EntityId, OpError> {
         out.entities
             .first()
             .map(|id| EntityId(*id))
-            .ok_or_else(|| OpError::Failed("nothing drawn".into()))
+            .ok_or_else(|| OpError::failed("nothing drawn"))
     };
     let circular = || -> Result<CircularId, OpError> {
         let e = first()?;
@@ -580,7 +577,7 @@ fn dimension_constraint(
             value: 1.0,
         },
         (k, _) => {
-            return Err(OpError::Failed(format!(
+            return Err(OpError::failed(format!(
                 "a {k:?} dimension does not apply to a {}",
                 p.shape.name()
             )));
@@ -640,7 +637,7 @@ fn draw(s: &mut Session, p: DrawParams) -> Result<DrawResult, OpError> {
         .doc
         .get(id)
         .cloned()
-        .ok_or_else(|| OpError::Failed("sketch vanished".into()))?;
+        .ok_or_else(|| OpError::failed("sketch vanished"))?;
     let props: Vec<(String, Value)> = p
         .dimensions
         .iter()
@@ -659,10 +656,13 @@ fn draw(s: &mut Session, p: DrawParams) -> Result<DrawResult, OpError> {
     let mut trial = sketch.clone();
     if let Err(m) = solve_checked(&mut trial, &object, |v| eval_in(&s.doc, v)) {
         if !was_error {
-            return Err(OpError::Failed(format!(
-                "drawing this {} would break the sketch: {m}",
-                p.shape.name()
-            )));
+            return Err(crate::sketch::would_break(
+                format!(
+                    "drawing this {} would break the sketch: {m}",
+                    p.shape.name()
+                ),
+                m,
+            ));
         }
     }
     out.created = sketch_created(&before, &sketch, &p.sketch);
@@ -687,27 +687,27 @@ fn drag_point(s: &mut Session, p: DragParams) -> Result<DragResult, OpError> {
     s.doc.recompute(&s.features);
     let (id, _) = sketch_obj(s, &p.sketch)?;
     if let ObjectState::Error(m) = s.doc.state(id) {
-        return Err(OpError::Failed(m));
+        return Err(OpError::failed(m));
     }
     let mut sk_ = match s.doc.outputs(id).and_then(|o| o.get("solved")) {
         Some(Value::Json(j)) => serde_json::from_value::<Sketch>(j.clone())
-            .map_err(|e| OpError::Failed(e.to_string()))?,
-        _ => return Err(OpError::Failed("the sketch is not evaluated".into())),
+            .map_err(|e| OpError::failed(e.to_string()))?,
+        _ => return Err(OpError::failed("the sketch is not evaluated")),
     };
     let point = PointId(EntityId(p.point));
     sk_.point(point)
         .map_err(|e| invalid("sketch.drag_point", e.to_string()))?;
     let report = sk_
         .solve_with_drag(point, Point2::new(p.to[0], p.to[1]))
-        .map_err(|e| OpError::Failed(e.to_string()))?;
+        .map_err(|e| OpError::failed(e.to_string()))?;
     if !report.converged {
-        return Err(OpError::Failed(format!(
+        return Err(OpError::failed(format!(
             "the constraints cannot be satisfied there (max residual {:.3e})",
             report.max_residual
         )));
     }
     let at = sk_.point(point).map_err(sk)?;
-    let json = serde_json::to_value(&sk_).map_err(|e| OpError::Failed(e.to_string()))?;
+    let json = serde_json::to_value(&sk_).map_err(|e| OpError::failed(e.to_string()))?;
     let origin = s.origin.clone();
     s.doc.transact(
         format!("Drag point {} ({})", p.point, p.sketch),
@@ -931,7 +931,7 @@ mod tests {
                 ExecOptions::default(),
             )
             .expect_err("conflict");
-        assert!(err.to_string().contains("would break the sketch"), "{err}");
+        assert!(err.is(gustave_document::codes::SKETCH_WOULD_BREAK), "{err}");
         assert_eq!(s.doc, before);
         // Invalid requests.
         for p in [

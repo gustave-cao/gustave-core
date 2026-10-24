@@ -27,7 +27,7 @@ fn value_from_json(v: &serde_json::Value) -> Result<Value, OpError> {
             }
         }
     }
-    Value::from_json(v).map_err(OpError::Failed)
+    Value::from_json(v).map_err(OpError::failed)
 }
 
 fn origin(s: &Session) -> String {
@@ -208,6 +208,12 @@ struct ObjectDetails {
     kind: String,
     state: String,
     message: Option<String>,
+    /// Stable code of the error (ADR-0021), with `message`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    /// Parameters of the error (object names, values…).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    params: BTreeMap<String, serde_json::Value>,
     suppressed: bool,
     /// Below the rollback bar (not evaluated).
     rolled_back: bool,
@@ -237,8 +243,8 @@ struct ListEntry {
 struct CheckResult {
     /// `true` when no object is in error.
     ok: bool,
-    /// Objects in error.
-    errors: Vec<(String, String)>,
+    /// Objects in error: `(name, fault)` (code, parameters, English message).
+    errors: Vec<(String, gustave_document::Fault)>,
     /// Rebuild profile: slowest objects first `(name, microseconds)`.
     slowest: Vec<(String, u128)>,
 }
@@ -309,7 +315,7 @@ pub fn register_core(r: &mut Registry) {
                 },
                 Some("json") | None => SummaryResult::Json(document_summary(&s.doc)),
                 Some(other) => {
-                    return Err(OpError::Failed(format!("unknown format `{other}`")));
+                    return Err(OpError::failed(format!("unknown format `{other}`")));
                 }
             })
         },
@@ -407,12 +413,16 @@ pub fn register_core(r: &mut Registry) {
             let id = find(s, &p.object)?;
             let o = s.doc.get(id).ok_or(DocError::NotFound(id))?;
             let rolled_back = s.doc.is_rolled_back(id);
-            let (state, message) = match s.doc.state(id) {
+            let (state, fault) = match s.doc.state(id) {
                 _ if rolled_back => ("rolled_back", None),
                 ObjectState::Ok => ("ok", None),
                 ObjectState::Dirty => ("dirty", None),
-                ObjectState::Error(m) => ("error", Some(m)),
-                ObjectState::Blocked(m) => ("blocked", Some(m)),
+                ObjectState::Error(f) => ("error", Some(f)),
+                ObjectState::Blocked(f) => ("blocked", Some(f)),
+            };
+            let (message, code, params) = match fault {
+                Some(f) => (Some(f.message), Some(f.code), f.params),
+                None => (None, None, BTreeMap::new()),
             };
             Ok(ObjectDetails {
                 id: id.to_string(),
@@ -420,6 +430,8 @@ pub fn register_core(r: &mut Registry) {
                 kind: o.kind.clone(),
                 state: state.into(),
                 message,
+                code,
+                params,
                 suppressed: o.suppressed,
                 rolled_back,
                 props: o
@@ -538,10 +550,10 @@ pub fn register_core(r: &mut Registry) {
         |s, p: RollbackSetParams| {
             let target = match (p.position.as_deref(), p.after.as_deref()) {
                 (Some(_), Some(_)) | (None, None) => {
-                    return Err(OpError::InvalidParams {
-                        op: "core.rollback.set".into(),
-                        message: "give exactly one of `position` and `after`".into(),
-                    });
+                    return Err(OpError::invalid(
+                        "core.rollback.set",
+                        "give exactly one of `position` and `after`",
+                    ));
                 }
                 (Some("end"), None) if s.doc.by_name("end").is_none() => None,
                 (Some(name), None) => Some(find(s, name)?),
@@ -596,10 +608,10 @@ pub fn register_core(r: &mut Registry) {
                 (Some(b), None) => (find(s, b)?, true),
                 (None, Some(a)) => (find(s, a)?, false),
                 _ => {
-                    return Err(OpError::InvalidParams {
-                        op: "core.object.move".into(),
-                        message: "give exactly one of `before` and `after`".into(),
-                    });
+                    return Err(OpError::invalid(
+                        "core.object.move",
+                        "give exactly one of `before` and `after`",
+                    ));
                 }
             };
             let label = format!(
@@ -695,11 +707,11 @@ pub fn register_core(r: &mut Registry) {
         |s, p: EvalParams| {
             s.doc.recompute(&s.features);
             let q = gustave_document::EvalContext::evaluate_in(&s.doc, &p.expression)
-                .map_err(OpError::Failed)?;
+                .map_err(OpError::failed)?;
             let value = match &p.unit {
                 Some(u) => q
                     .format_in(u, 6)
-                    .map_err(|e| OpError::Failed(e.to_string()))?,
+                    .map_err(|e| OpError::failed(e.to_string()))?,
                 None => q.to_string(),
             };
             Ok(EvalResult {
@@ -722,10 +734,10 @@ pub fn register_core(r: &mut Registry) {
             let q: Quantity = p
                 .value
                 .parse()
-                .map_err(|e: gustave_units::UnitError| OpError::Failed(e.to_string()))?;
+                .map_err(|e: gustave_units::UnitError| OpError::failed(e.to_string()))?;
             let v = q
                 .value_in(&p.to)
-                .map_err(|e| OpError::Failed(e.to_string()))?;
+                .map_err(|e| OpError::failed(e.to_string()))?;
             Ok(ConvertResult {
                 value: v,
                 text: format!("{v} {}", p.to),
@@ -763,8 +775,8 @@ pub fn register_core(r: &mut Registry) {
         ],
         // Exécuté par le registre lui-même (il a besoin du registre pour lancer les étapes).
         |_, _: BatchParams| -> Result<BatchResult, OpError> {
-            Err(OpError::Failed(
-                "core.batch must be run through Registry::execute".into(),
+            Err(OpError::failed(
+                "core.batch must be run through Registry::execute",
             ))
         },
     ));

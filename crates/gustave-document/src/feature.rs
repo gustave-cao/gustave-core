@@ -100,7 +100,7 @@ pub trait Feature: Send + Sync {
     fn kind(&self) -> &'static str;
 
     /// Evaluates the object. Errors must be human-readable: they are shown to the user.
-    fn evaluate(&self, ctx: &EvalContext<'_>, object: &Object) -> Result<Outputs, String>;
+    fn evaluate(&self, ctx: &EvalContext<'_>, object: &Object) -> Result<Outputs, crate::Fault>;
 
     /// Called before an object of this kind is deleted through a deletion plan
     /// ([`FeatureRegistry::plan_delete`], used by `core.object.delete`): the feature may
@@ -112,14 +112,17 @@ pub trait Feature: Send + Sync {
 
 /// Default evaluation for kinds without a dedicated feature: every property is evaluated
 /// (expressions computed, other values copied) into an output of the same key.
-pub(crate) fn evaluate_generic(ctx: &EvalContext<'_>, object: &Object) -> Result<Outputs, String> {
+pub(crate) fn evaluate_generic(
+    ctx: &EvalContext<'_>,
+    object: &Object,
+) -> Result<Outputs, crate::Fault> {
     object
         .props
         .iter()
         .map(|(k, v)| {
             ctx.eval_value(v)
                 .map(|v| (k.clone(), v))
-                .map_err(|e| format!("{k}: {e}"))
+                .map_err(|e| crate::Fault::generic(format!("{k}: {e}")))
         })
         .collect()
 }
@@ -133,11 +136,14 @@ impl Feature for ParameterFeature {
         "core.parameter"
     }
 
-    fn evaluate(&self, ctx: &EvalContext<'_>, object: &Object) -> Result<Outputs, String> {
-        let raw = object
-            .props
-            .get("value")
-            .ok_or("missing property `value`")?;
+    fn evaluate(&self, ctx: &EvalContext<'_>, object: &Object) -> Result<Outputs, crate::Fault> {
+        let raw = object.props.get("value").ok_or_else(|| {
+            crate::Fault::new(
+                crate::codes::OBJECT_MISSING_PROPERTY,
+                "missing property `value`",
+            )
+            .with("key", "value")
+        })?;
         let value = ctx.eval_value(raw)?;
         if let Some(Value::Text(unit)) = object.props.get("unit") {
             let expected = gustave_units::parse_unit_expr(unit)
@@ -145,10 +151,14 @@ impl Feature for ParameterFeature {
                 .dimension;
             let got = value.as_quantity().map(|q| q.dimension());
             if got != Some(expected) {
-                return Err(format!(
-                    "expected a value in {unit} (dimension {expected}), got {}",
-                    got.map_or_else(|| value.type_name().to_string(), |d| d.to_string())
-                ));
+                let got = got.map_or_else(|| value.type_name().to_string(), |d| d.to_string());
+                return Err(crate::Fault::new(
+                    crate::codes::PARAM_UNIT_MISMATCH,
+                    format!("expected a value in {unit} (dimension {expected}), got {got}"),
+                )
+                .with("unit", unit.as_str())
+                .with("expected", expected.to_string())
+                .with("got", got));
             }
         }
         let mut out = Outputs::new();

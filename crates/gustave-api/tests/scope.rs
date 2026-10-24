@@ -26,7 +26,7 @@ fn registry() -> Registry {
         |s: &mut Session, p: ExportParams| {
             let path = s.confine_path("test.export", &p.path)?;
             if !s.dry_run {
-                std::fs::write(&path, "data").map_err(|e| OpError::Failed(e.to_string()))?;
+                std::fs::write(&path, "data").map_err(|e| OpError::failed(e.to_string()))?;
             }
             Ok(path.to_string_lossy().to_string())
         },

@@ -84,7 +84,7 @@ fn cycles_are_reported() {
     .expect("ok");
     let r = doc.recompute(&FeatureRegistry::default());
     assert_eq!(r.errors.len(), 2);
-    assert!(r.errors[0].1.contains("cycle"));
+    assert!(r.errors[0].1.is(codes::OBJECT_CYCLE), "{:?}", r.errors);
 }
 
 #[test]
@@ -96,7 +96,11 @@ fn expected_unit_is_checked() {
     .expect("ok");
     let r = doc.recompute(&FeatureRegistry::default());
     assert_eq!(r.errors.len(), 1);
-    assert!(r.errors[0].1.contains("expected"));
+    assert!(
+        r.errors[0].1.is(codes::PARAM_UNIT_MISMATCH),
+        "{:?}",
+        r.errors
+    );
 }
 
 #[test]
@@ -383,7 +387,7 @@ impl Feature for Guarded {
     fn kind(&self) -> &'static str {
         "test.guarded"
     }
-    fn evaluate(&self, _: &EvalContext<'_>, _: &Object) -> Result<Outputs, String> {
+    fn evaluate(&self, _: &EvalContext<'_>, _: &Object) -> Result<Outputs, Fault> {
         Ok(Outputs::new())
     }
     fn before_delete(&self, _: &Document, o: &Object, plan: &mut DeletePlan) {

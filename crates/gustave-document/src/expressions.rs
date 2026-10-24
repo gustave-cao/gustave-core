@@ -14,7 +14,7 @@
 //!   `30 deg`) que l'analyseur relit à l'identique ([`quantity_literal`]).
 
 use crate::index::{parsed_expr, path_head};
-use crate::{Document, EvalContext, ObjectId, ObjectState, Value};
+use crate::{Document, EvalContext, ObjectId, ObjectState, Value, codes};
 use gustave_expr::{EvalError, Expr, ExprError};
 use gustave_units::{Dimension, Quantity};
 use serde::Serialize;
@@ -233,27 +233,33 @@ pub fn explain_state(doc: &Document, id: ObjectId) -> Option<ExprProblem> {
     let o = doc.get(id)?;
     match doc.state(id) {
         ObjectState::Ok | ObjectState::Dirty => None,
-        ObjectState::Blocked(m) => {
-            let name = m
-                .strip_prefix("input `")
-                .and_then(|r| r.split_once('`'))
-                .map(|(n, _)| n.to_string());
+        ObjectState::Blocked(f) => {
+            let input = f.param_str("input").map(str::to_string);
             Some(ExprProblem::new(
                 ProblemKind::InputError,
-                match name {
-                    Some(n) if m.contains("rollback bar") => {
+                match input {
+                    Some(n) if f.is(codes::OBJECT_BLOCKED_ROLLBACK) => {
                         format!("uses `{n}`, which is below the rollback bar")
                     }
                     Some(n) => format!("uses `{n}`, which has an error"),
-                    None => m,
+                    None => f.message,
                 },
             ))
         }
-        ObjectState::Error(m) => {
-            if let Some(names) = m.strip_prefix("dependency cycle between ") {
+        ObjectState::Error(f) => {
+            if f.is(codes::OBJECT_CYCLE) {
+                let names: Vec<&str> = f
+                    .params
+                    .get("names")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                    .unwrap_or_default();
                 return Some(ExprProblem::new(
                     ProblemKind::Cycle,
-                    format!("circular definition: {names} are defined in terms of each other"),
+                    format!(
+                        "circular definition: {} are defined in terms of each other",
+                        names.join(", ")
+                    ),
                 ));
             }
             // Expressions de l'objet, dans l'ordre des propriétés : la première qui échoue.
@@ -267,10 +273,10 @@ pub fn explain_state(doc: &Document, id: ObjectId) -> Option<ExprProblem> {
                     }
                 }
             }
-            if let (Some(rest), Some(Value::Text(unit))) =
-                (m.strip_prefix("expected a value in "), o.props.get("unit"))
+            if let (true, Some(Value::Text(unit))) =
+                (f.is(codes::PARAM_UNIT_MISMATCH), o.props.get("unit"))
             {
-                let got = rest.rsplit_once(", got ").map_or("", |(_, g)| g);
+                let got = f.param_str("got").unwrap_or("");
                 let got = match doc.outputs(id).and_then(|out| out.get("value")) {
                     Some(v) => v
                         .as_quantity()
@@ -282,7 +288,7 @@ pub fn explain_state(doc: &Document, id: ObjectId) -> Option<ExprProblem> {
                     format!("inconsistent units: the value is {got}, but the unit is {unit}"),
                 ));
             }
-            Some(ExprProblem::new(ProblemKind::Other, m))
+            Some(ExprProblem::new(ProblemKind::Other, f.message))
         }
     }
 }

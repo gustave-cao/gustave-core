@@ -95,6 +95,18 @@ pub enum SketchStatus {
     },
 }
 
+impl SketchStatus {
+    /// Stable code of the status (ADR-0021): `fully_constrained`, `under_constrained` or
+    /// `over_constrained`. Decide on it, never on the status text.
+    pub fn code(&self) -> &'static str {
+        match self {
+            SketchStatus::FullyConstrained => "fully_constrained",
+            SketchStatus::UnderConstrained { .. } => "under_constrained",
+            SketchStatus::OverConstrained { .. } => "over_constrained",
+        }
+    }
+}
+
 /// A linear dependency found among the constraint equations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dependency {

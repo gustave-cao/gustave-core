@@ -166,7 +166,7 @@ fn evaluated_object_using_a_rolled_back_one_is_blocked() {
     doc.recompute(&reg());
     for n in ["A", "p"] {
         assert!(
-            matches!(doc.state(id(&doc, n)), ObjectState::Blocked(m) if m.contains("rollback bar")),
+            matches!(doc.state(id(&doc, n)), ObjectState::Blocked(f) if f.is(codes::OBJECT_BLOCKED_ROLLBACK)),
             "{n}: {:?}",
             doc.state(id(&doc, n))
         );

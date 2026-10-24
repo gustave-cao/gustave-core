@@ -32,6 +32,11 @@ impl FromStr for ObjectId {
 }
 
 /// Evaluation state of an object.
+///
+/// Errors carry a [`Fault`](crate::Fault): decide on its code, never on its message
+/// (ADR-0021). Serialized as `{"state": "error", "message": {"code": …, "message": …}}`;
+/// the older form `{"state": "error", "message": "text"}` still reads back (as a
+/// [`codes::GENERIC`](crate::codes::GENERIC) fault).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(tag = "state", content = "message", rename_all = "snake_case")]
 pub enum ObjectState {
@@ -41,9 +46,21 @@ pub enum ObjectState {
     /// Evaluated successfully.
     Ok,
     /// Evaluation failed (explicit, never silent).
-    Error(String),
-    /// Skipped because an input is in error.
-    Blocked(String),
+    Error(crate::Fault),
+    /// Skipped because an input is in error or below the rollback bar
+    /// ([`codes::OBJECT_BLOCKED_INPUT`](crate::codes::OBJECT_BLOCKED_INPUT),
+    /// [`codes::OBJECT_BLOCKED_ROLLBACK`](crate::codes::OBJECT_BLOCKED_ROLLBACK)).
+    Blocked(crate::Fault),
+}
+
+impl ObjectState {
+    /// The fault of an object in error or blocked.
+    pub fn fault(&self) -> Option<&crate::Fault> {
+        match self {
+            ObjectState::Error(f) | ObjectState::Blocked(f) => Some(f),
+            ObjectState::Dirty | ObjectState::Ok => None,
+        }
+    }
 }
 
 /// A node of the document graph.
