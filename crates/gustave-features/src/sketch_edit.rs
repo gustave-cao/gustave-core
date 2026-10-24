@@ -596,6 +596,23 @@ pub fn constraints_for(
     kind: ConstrainKind,
     entities: &[u32],
 ) -> Result<Vec<Constraint>, String> {
+    let mut out = constraint_candidates(s, kind, entities)?;
+    // Pas de doublon d'une contrainte déjà présente.
+    out.retain(|c| !s.constraints().any(|(_, x)| x == c));
+    if out.is_empty() {
+        return Err("these constraints are already there".into());
+    }
+    Ok(out)
+}
+
+/// The constraints `kind` makes of a selection, existing ones included: `Err` only when
+/// the selection does not fit the kind. The interface tells a wrong selection from a
+/// constraint already there with it (revue doc 19, vague de contrôle, R-1114).
+pub fn constraint_candidates(
+    s: &Sketch,
+    kind: ConstrainKind,
+    entities: &[u32],
+) -> Result<Vec<Constraint>, String> {
     use ConstrainKind as K;
     let sel = entities
         .iter()
@@ -738,12 +755,7 @@ pub fn constraints_for(
             }
         }
     }
-    // Pas de doublon d'une contrainte déjà présente.
-    out.retain(|c| !s.constraints().any(|(_, x)| x == c));
     out.dedup();
-    if out.is_empty() {
-        return Err("these constraints are already there".into());
-    }
     Ok(out)
 }
 
