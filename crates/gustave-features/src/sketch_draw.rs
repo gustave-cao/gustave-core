@@ -76,6 +76,27 @@ pub enum Shape {
         /// End point `[x, y]` (the solver puts it on the circle).
         end: [f64; 2],
     },
+    /// A regular polygon: `sides` lines with coincident corners and equal lengths, their
+    /// corners on a construction circle around `center` (handle `center`); `vertex` is
+    /// the first corner (handle `start`).
+    Polygon {
+        /// Centre `[x, y]`.
+        center: [f64; 2],
+        /// First corner `[x, y]`.
+        vertex: [f64; 2],
+        /// Number of sides (3 to 64).
+        sides: u32,
+    },
+    /// A straight slot: two half circles of radius `radius` centred on `start` and
+    /// `end` (handles), joined by two tangent lines.
+    Slot {
+        /// First centre `[x, y]`.
+        start: [f64; 2],
+        /// Second centre `[x, y]`.
+        end: [f64; 2],
+        /// Radius (half the width, mm).
+        radius: f64,
+    },
 }
 
 impl Shape {
@@ -87,6 +108,8 @@ impl Shape {
             Shape::Rectangle { .. } => "rectangle",
             Shape::Circle { .. } => "circle",
             Shape::Arc { .. } => "arc",
+            Shape::Polygon { .. } => "polygon",
+            Shape::Slot { .. } => "slot",
         }
     }
 
@@ -103,6 +126,8 @@ impl Shape {
             ],
             Shape::Circle { .. } => &[Handle::Center],
             Shape::Arc { .. } => &[Handle::Center, Handle::Start, Handle::End],
+            Shape::Polygon { .. } => &[Handle::Center, Handle::Start],
+            Shape::Slot { .. } => &[Handle::Start, Handle::End],
         }
     }
 
@@ -129,6 +154,23 @@ impl Shape {
                     && finite(end)
                     && pt(center).distance(pt(start)) > MIN_SIZE
                     && pt(center).distance(pt(end)) > MIN_SIZE
+                    && pt(start).distance(pt(end)) > MIN_SIZE
+            }
+            Shape::Polygon {
+                center,
+                vertex,
+                sides,
+            } => {
+                finite(center)
+                    && finite(vertex)
+                    && (3..=64).contains(sides)
+                    && pt(center).distance(pt(vertex)) > MIN_SIZE
+            }
+            Shape::Slot { start, end, radius } => {
+                finite(start)
+                    && finite(end)
+                    && radius.is_finite()
+                    && *radius > MIN_SIZE
                     && pt(start).distance(pt(end)) > MIN_SIZE
             }
         };
@@ -189,6 +231,16 @@ pub struct CoincidentWith {
     pub point: u32,
 }
 
+/// A handle of the new shape tied to an existing curve (snapping on a curve, at the
+/// middle of a line, at an intersection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OnCurve {
+    /// Handle of the new shape.
+    pub handle: Handle,
+    /// Entity id of the existing line, circle or arc.
+    pub curve: u32,
+}
+
 /// Kind of a driving dimension created with a drawn shape (dynamic input).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
@@ -237,6 +289,13 @@ pub struct DrawParams {
     /// Coincident constraints with existing points (snapping).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coincident: Vec<CoincidentWith>,
+    /// Handles put on existing curves (`PointOnLine` / `PointOnCircle`): snapping on a
+    /// curve, or on two curves at their intersection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_curve: Vec<OnCurve>,
+    /// Handles put at the middle of existing lines (`Midpoint`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midpoint: Vec<OnCurve>,
     /// Line only: add a `Horizontal` constraint (inferred alignment).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub horizontal: bool,
@@ -262,12 +321,18 @@ impl DrawParams {
     /// Checks the geometry and the constraint requests (no document access).
     pub fn validate(&self) -> Result<(), String> {
         self.shape.validate()?;
-        for c in &self.coincident {
-            if !self.shape.handles().contains(&c.handle) {
+        let handles = self
+            .coincident
+            .iter()
+            .map(|c| c.handle)
+            .chain(self.on_curve.iter().map(|c| c.handle))
+            .chain(self.midpoint.iter().map(|c| c.handle));
+        for h in handles {
+            if !self.shape.handles().contains(&h) {
                 return Err(format!(
                     "a {} has no `{}` handle",
                     self.shape.name(),
-                    c.handle.name()
+                    h.name()
                 ));
             }
         }
@@ -285,7 +350,7 @@ impl DrawParams {
                 Shape::Rectangle { .. } => matches!(d.kind, K::Width | K::Height),
                 Shape::Circle { .. } => matches!(d.kind, K::Radius | K::Diameter),
                 Shape::Arc { .. } => matches!(d.kind, K::Radius | K::Diameter | K::Sweep),
-                Shape::Point { .. } => false,
+                Shape::Point { .. } | Shape::Polygon { .. } | Shape::Slot { .. } => false,
             };
             if !ok {
                 return Err(format!(
@@ -345,6 +410,30 @@ pub struct DragParams {
     pub point: u32,
     /// Target position `[x, y]` (mm).
     pub to: [f64; 2],
+    /// Existing point the dragged point was dropped on: a `Coincident` constraint is
+    /// added in the same transaction (snapping while dragging).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coincident_with: Option<u32>,
+}
+
+/// Parameters of `sketch.drag_entity`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DragEntityParams {
+    /// Sketch name.
+    pub sketch: String,
+    /// Entity id of the line, circle or arc to drag.
+    pub entity: u32,
+    /// Where the drag started `[x, y]` (mm): a line moves by `to - from`.
+    pub from: [f64; 2],
+    /// Where the pointer is `[x, y]` (mm): the rim of a circle or an arc passes there.
+    pub to: [f64; 2],
+}
+
+impl DragEntityParams {
+    /// Parameters as JSON.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
 }
 
 impl DragParams {
@@ -380,6 +469,21 @@ pub fn sketch_of(doc: &Document, name: &str) -> Option<Sketch> {
 
 fn invalid(op: &str, message: String) -> OpError {
     OpError::invalid(op, message)
+}
+
+/// Refusal to change reference geometry (code `sketch.reference_geometry`).
+pub(crate) fn reference_refused(op: &str, entity: u32) -> OpError {
+    OpError::InvalidParams {
+        op: op.to_string(),
+        fault: gustave_document::Fault::new(
+            gustave_document::codes::SKETCH_REFERENCE_GEOMETRY,
+            format!(
+                "entity {entity} is reference geometry (origin, axes, projected edges): \
+                 it cannot be changed"
+            ),
+        )
+        .with("entity", entity),
+    }
 }
 
 fn pt(p: &[f64; 2]) -> Point2 {
@@ -485,6 +589,111 @@ fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
             handle(&mut out, Handle::Start, pa);
             handle(&mut out, Handle::End, pb);
         }
+        Shape::Polygon {
+            center,
+            vertex,
+            sides,
+        } => {
+            use gustave_sketch::{CircleId, CircularId};
+            let (c, v) = (pt(center), pt(vertex));
+            let r = c.distance(v);
+            let a0 = (v.y - c.y).atan2(v.x - c.x);
+            let n = *sides as usize;
+            let corner = |k: usize| {
+                let a = a0 + std::f64::consts::TAU * k as f64 / n as f64;
+                [c.x + r * a.cos(), c.y + r * a.sin()]
+            };
+            let pc = sketch.add_point(c);
+            let circle = sketch.add_circle(pc, r).map_err(sk)?;
+            sketch.set_construction(circle.0, true).map_err(sk)?;
+            let mut lines = Vec::new();
+            for k in 0..n {
+                lines.push(add_line(
+                    sketch,
+                    construction,
+                    corner(k),
+                    corner((k + 1) % n),
+                )?);
+            }
+            for k in 0..n {
+                let (l, start, _) = lines[k];
+                let (_, _, prev_end) = lines[(k + n - 1) % n];
+                constraints.push(Constraint::Coincident {
+                    a: prev_end,
+                    b: start,
+                });
+                constraints.push(Constraint::PointOnCircle {
+                    point: start,
+                    circle: CircularId::Circle(CircleId(circle.0)),
+                });
+                if k > 0 {
+                    constraints.push(Constraint::EqualLength {
+                        a: lines[0].0,
+                        b: l,
+                    });
+                }
+                out.entities.push(l.0.0);
+            }
+            out.entities.push(circle.0.0);
+            handle(&mut out, Handle::Center, pc);
+            handle(&mut out, Handle::Start, lines[0].1);
+        }
+        Shape::Slot { start, end, radius } => {
+            use gustave_sketch::CircularId;
+            let (c1, c2) = (pt(start), pt(end));
+            let u = (c2 - c1)
+                .normalized()
+                .ok_or_else(|| OpError::failed("degenerate slot"))?;
+            let nrm = gustave_math::Vec2::new(-u.y, u.x) * *radius;
+            let xy = |p: Point2| [p.x, p.y];
+            let (p1, p2) = (sketch.add_point(c1), sketch.add_point(c2));
+            // Côté gauche c1 → c2, côté droit c2 → c1 ; demi-cercles en sens trigonométrique.
+            let top = add_line(sketch, construction, xy(c1 + nrm), xy(c2 + nrm))?;
+            let bottom = add_line(sketch, construction, xy(c2 - nrm), xy(c1 - nrm))?;
+            let (a1s, a1e) = (sketch.add_point(c1 + nrm), sketch.add_point(c1 - nrm));
+            let (a2s, a2e) = (sketch.add_point(c2 - nrm), sketch.add_point(c2 + nrm));
+            let arc1 = sketch.add_arc(p1, a1s, a1e).map_err(sk)?;
+            let arc2 = sketch.add_arc(p2, a2s, a2e).map_err(sk)?;
+            for a in [arc1, arc2] {
+                sketch.set_construction(a.0, construction).map_err(sk)?;
+            }
+            constraints.extend([
+                Constraint::Coincident { a: top.1, b: a1s },
+                Constraint::Coincident {
+                    a: bottom.2,
+                    b: a1e,
+                },
+                Constraint::Coincident {
+                    a: bottom.1,
+                    b: a2s,
+                },
+                Constraint::Coincident { a: top.2, b: a2e },
+                Constraint::TangentLineCircle {
+                    line: top.0,
+                    circle: CircularId::Arc(arc1),
+                },
+                Constraint::TangentLineCircle {
+                    line: top.0,
+                    circle: CircularId::Arc(arc2),
+                },
+                Constraint::TangentLineCircle {
+                    line: bottom.0,
+                    circle: CircularId::Arc(arc1),
+                },
+                Constraint::TangentLineCircle {
+                    line: bottom.0,
+                    circle: CircularId::Arc(arc2),
+                },
+                Constraint::EqualRadius {
+                    a: CircularId::Arc(arc1),
+                    b: CircularId::Arc(arc2),
+                },
+            ]);
+            out.entities
+                .extend([top.0.0.0, arc2.0.0, bottom.0.0.0, arc1.0.0]);
+            handle(&mut out, Handle::Start, p1);
+            handle(&mut out, Handle::End, p2);
+        }
     }
     for c in &p.coincident {
         let a = out
@@ -494,6 +703,18 @@ fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
             a: PointId(EntityId(a)),
             b: PointId(EntityId(c.point)),
         });
+    }
+    for (c, middle) in p
+        .on_curve
+        .iter()
+        .map(|c| (c, false))
+        .chain(p.midpoint.iter().map(|c| (c, true)))
+    {
+        let point = out
+            .handle(c.handle)
+            .map(|a| PointId(EntityId(a)))
+            .ok_or_else(|| OpError::failed(format!("no `{}` handle", c.handle.name())))?;
+        constraints.push(on_curve_constraint(sketch, point, c.curve, middle)?);
     }
     for c in constraints {
         out.constraints
@@ -506,6 +727,40 @@ fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
         out.dimensions.push(id.0);
     }
     Ok(out)
+}
+
+/// `PointOnLine` / `PointOnCircle` (or `Midpoint` of a line when `middle`) tying `point`
+/// to the existing curve `curve`.
+fn on_curve_constraint(
+    sketch: &Sketch,
+    point: PointId,
+    curve: u32,
+    middle: bool,
+) -> Result<Constraint, OpError> {
+    use gustave_sketch::{ArcId, CircleId, CircularId, EntityKind};
+    let e = sketch
+        .entity(EntityId(curve))
+        .ok_or_else(|| OpError::failed(format!("no entity {curve}")))?;
+    let line = LineId(EntityId(curve));
+    Ok(match (&e.kind, middle) {
+        (EntityKind::Line { .. }, true) => Constraint::Midpoint { point, line },
+        (EntityKind::Line { .. }, false) => Constraint::PointOnLine { point, line },
+        (EntityKind::Circle { .. }, false) => Constraint::PointOnCircle {
+            point,
+            circle: CircularId::Circle(CircleId(EntityId(curve))),
+        },
+        (EntityKind::Arc { .. }, false) => Constraint::PointOnCircle {
+            point,
+            circle: CircularId::Arc(ArcId(EntityId(curve))),
+        },
+        _ => {
+            return Err(OpError::failed(format!(
+                "entity {curve} ({}) cannot hold a point{}",
+                e.kind_name(),
+                if middle { " at its middle" } else { "" }
+            )));
+        }
+    })
 }
 
 /// The dimensional constraint of a typed value, on the handles of the new shape.
@@ -697,9 +952,27 @@ fn drag_point(s: &mut Session, p: DragParams) -> Result<DragResult, OpError> {
     let point = PointId(EntityId(p.point));
     sk_.point(point)
         .map_err(|e| invalid("sketch.drag_point", e.to_string()))?;
-    let report = sk_
+    let mut report = sk_
         .solve_with_drag(point, Point2::new(p.to[0], p.to[1]))
         .map_err(|e| OpError::failed(e.to_string()))?;
+    // Lâché sur un point existant : coïncidence dans la même transaction (R-108).
+    if let Some(other) = p.coincident_with.filter(|o| *o != p.point) {
+        sk_.add_constraint(Constraint::Coincident {
+            a: point,
+            b: PointId(EntityId(other)),
+        })
+        .map_err(|e| invalid("sketch.drag_point", e.to_string()))?;
+        report = sk_.solve();
+        if let gustave_sketch::SketchStatus::OverConstrained { conflicting, .. } = &report.status {
+            if !conflicting.is_empty() {
+                return Err(OpError::failed(format!(
+                    "point {} cannot be made coincident with point {other}: conflicting \
+                     constraints {conflicting:?}",
+                    p.point
+                )));
+            }
+        }
+    }
     if !report.converged {
         return Err(OpError::failed(format!(
             "the constraints cannot be satisfied there (max residual {:.3e})",
@@ -707,15 +980,125 @@ fn drag_point(s: &mut Session, p: DragParams) -> Result<DragResult, OpError> {
         )));
     }
     let at = sk_.point(point).map_err(sk)?;
-    let json = serde_json::to_value(&sk_).map_err(|e| OpError::failed(e.to_string()))?;
-    let origin = s.origin.clone();
-    s.doc.transact(
+    store_dragged(
+        s,
+        id,
+        &sk_,
         format!("Drag point {} ({})", p.point, p.sketch),
-        origin,
-        |t| t.set(id, "sketch", Some(Value::Json(json))),
     )?;
     Ok(DragResult {
         at: [at.x, at.y],
+        dof: report.dof,
+    })
+}
+
+/// Stores a sketch solved by a drag, in one transaction.
+fn store_dragged(
+    s: &mut Session,
+    id: gustave_document::ObjectId,
+    sketch: &Sketch,
+    label: String,
+) -> Result<(), OpError> {
+    let json = serde_json::to_value(sketch).map_err(|e| OpError::failed(e.to_string()))?;
+    let origin = s.origin.clone();
+    s.doc.transact(label, origin, |t| {
+        t.set(id, "sketch", Some(Value::Json(json)))
+    })?;
+    Ok(())
+}
+
+/// Soft targets of a drag of `entity` from `from` to `to`: a line translates (its two
+/// end points), a circle or an arc keeps its centre and passes through `to`.
+fn entity_drag_targets(
+    sk_: &Sketch,
+    entity: EntityId,
+    from: Point2,
+    to: Point2,
+) -> Result<Vec<(gustave_sketch::ParamId, f64)>, String> {
+    use gustave_sketch::EntityKind;
+    let e = sk_
+        .entity(entity)
+        .ok_or_else(|| format!("no entity {}", entity.0))?;
+    let pt =
+        |p: PointId| -> Result<(gustave_sketch::ParamId, gustave_sketch::ParamId, Point2), String> {
+            let (x, y) = sk_.point_params(p).map_err(|e| e.to_string())?;
+            Ok((x, y, sk_.point(p).map_err(|e| e.to_string())?))
+        };
+    let mut out = Vec::new();
+    match e.kind {
+        EntityKind::Line { start, end } => {
+            let d = to - from;
+            for p in [start, end] {
+                let (x, y, at) = pt(p)?;
+                out.push((x, at.x + d.x));
+                out.push((y, at.y + d.y));
+            }
+        }
+        EntityKind::Circle { center, radius } => {
+            let (x, y, c) = pt(center)?;
+            out.push((x, c.x));
+            out.push((y, c.y));
+            out.push((radius, c.distance(to).max(MIN_SIZE * 10.0)));
+        }
+        EntityKind::Arc { center, start, end } => {
+            let (x, y, c) = pt(center)?;
+            out.push((x, c.x));
+            out.push((y, c.y));
+            let r = c.distance(to).max(MIN_SIZE * 10.0);
+            for p in [start, end] {
+                let (px, py, at) = pt(p)?;
+                let u = (at - c)
+                    .normalized()
+                    .unwrap_or(gustave_math::Vec2::new(1.0, 0.0));
+                out.push((px, c.x + u.x * r));
+                out.push((py, c.y + u.y * r));
+            }
+        }
+        EntityKind::Point { .. } => {
+            return Err("drag a point with sketch.drag_point".into());
+        }
+    }
+    Ok(out)
+}
+
+fn drag_entity(s: &mut Session, p: DragEntityParams) -> Result<DragResult, OpError> {
+    let op = "sketch.drag_entity";
+    if !p.from.iter().chain(p.to.iter()).all(|v| v.is_finite()) {
+        return Err(invalid(op, "non-finite position".into()));
+    }
+    s.doc.recompute(&s.features);
+    let (id, _) = sketch_obj(s, &p.sketch)?;
+    if let ObjectState::Error(m) = s.doc.state(id) {
+        return Err(OpError::failed(m));
+    }
+    let mut sk_ = match s.doc.outputs(id).and_then(|o| o.get("solved")) {
+        Some(Value::Json(j)) => serde_json::from_value::<Sketch>(j.clone())
+            .map_err(|e| OpError::failed(e.to_string()))?,
+        _ => return Err(OpError::failed("the sketch is not evaluated")),
+    };
+    let entity = EntityId(p.entity);
+    if sk_.is_external(entity) {
+        return Err(reference_refused(op, p.entity));
+    }
+    let targets =
+        entity_drag_targets(&sk_, entity, pt(&p.from), pt(&p.to)).map_err(|m| invalid(op, m))?;
+    let report = sk_
+        .solve_with_targets(&targets)
+        .map_err(|e| OpError::failed(e.to_string()))?;
+    if !report.converged {
+        return Err(OpError::failed(format!(
+            "the constraints cannot be satisfied there (max residual {:.3e})",
+            report.max_residual
+        )));
+    }
+    store_dragged(
+        s,
+        id,
+        &sk_,
+        format!("Drag entity {} ({})", p.entity, p.sketch),
+    )?;
+    Ok(DragResult {
+        at: p.to,
         dof: report.dof,
     })
 }
@@ -758,13 +1141,42 @@ pub fn register_draw_ops(r: &mut Registry) {
         "Drag a sketch point",
         "Moves a point as close as possible to `to` while keeping every constraint satisfied \
          (the target is a soft goal; other geometry moves as little as possible), then stores \
-         the solved sketch as one undoable transaction. Fully constrained points do not move.",
+         the solved sketch as one undoable transaction. Fully constrained points do not move. \
+         `coincident_with` (a point id) also makes the point coincident with that point \
+         (dropped on it), in the same transaction.",
         Risk::Write,
-        vec![(
-            "Drag point 3",
-            json!({"sketch": "Profile", "point": 3, "to": [12.5, 30]}),
-        )],
+        vec![
+            (
+                "Drag point 3",
+                json!({"sketch": "Profile", "point": 3, "to": [12.5, 30]}),
+            ),
+            (
+                "Drop point 3 on point 7",
+                json!({"sketch": "Profile", "point": 3, "to": [40, 0], "coincident_with": 7}),
+            ),
+        ],
         drag_point,
+    ));
+    r.register(TypedOp::new(
+        "sketch.drag_entity",
+        "Drag a sketch line, circle or arc",
+        "Drags a whole entity while keeping every constraint satisfied (soft goal, like \
+         sketch.drag_point): a line is translated by `to - from` (its two end points), the \
+         rim of a circle or an arc is pulled through `to` (radius change, centre held). \
+         Stores the solved sketch as one undoable transaction. Reference geometry cannot \
+         be dragged.",
+        Risk::Write,
+        vec![
+            (
+                "Move line 2 by 10 mm along X",
+                json!({"sketch": "Profile", "entity": 2, "from": [5, 0], "to": [15, 0]}),
+            ),
+            (
+                "Pull circle 5 to a 12 mm radius",
+                json!({"sketch": "Profile", "entity": 5, "from": [46, 20], "to": [52, 20]}),
+            ),
+        ],
+        drag_entity,
     ));
 }
 
@@ -963,6 +1375,7 @@ mod tests {
                     sketch: "S".into(),
                     point: end,
                     to: [20.0, 5.0],
+                    coincident_with: None,
                 }
                 .to_json(),
                 ExecOptions::default(),
@@ -987,5 +1400,154 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Revue doc 19, R-107 : accrochage au milieu d'une ligne et sur une courbe →
+    /// contraintes `Midpoint` et `PointOnCircle`, dans la transaction du tracé.
+    #[test]
+    fn snaps_on_curves_become_constraints() {
+        let (r, mut s) = setup();
+        let l = draw_json(
+            &r,
+            &mut s,
+            json!({"sketch": "S", "shape": {"line": {"start": [0, 0], "end": [20, 0]}}}),
+        );
+        let c = draw_json(
+            &r,
+            &mut s,
+            json!({"sketch": "S", "shape": {"circle": {"center": [40, 0], "radius": 5}}}),
+        );
+        let undo = s.doc.undo_labels().len();
+        let res = draw_json(
+            &r,
+            &mut s,
+            json!({"sketch": "S", "shape": {"line": {"start": [10, 0], "end": [40, 5]}},
+                   "midpoint": [{"handle": "start", "curve": l.entities[0]}],
+                   "on_curve": [{"handle": "end", "curve": c.entities[0]}]}),
+        );
+        assert_eq!(s.doc.undo_labels().len(), undo + 1, "one undo step");
+        let sk = sketch_of(&s.doc, "S").expect("sketch");
+        let kinds: Vec<&str> = res
+            .constraints
+            .iter()
+            .filter_map(|id| sk.constraint(gustave_sketch::ConstraintId(*id)))
+            .map(|c| c.kind_name())
+            .collect();
+        assert!(kinds.contains(&"midpoint"), "{kinds:?}");
+        assert!(kinds.contains(&"point-on-circle"), "{kinds:?}");
+        // Bad curve kinds are refused.
+        let bad = r.execute(
+            &mut s,
+            "sketch.draw",
+            json!({"sketch": "S", "shape": {"point": {"at": [40, 5]}},
+                   "midpoint": [{"handle": "point", "curve": c.entities[0]}]}),
+            ExecOptions::default(),
+        );
+        assert!(bad.is_err());
+    }
+
+    /// Revue doc 19, R-109 : polygone régulier et rainure, une étape d'annulation chacun,
+    /// sans contrainte redondante (degrés de liberté : centre, taille, rotation).
+    #[test]
+    fn polygon_and_slot_are_well_constrained() {
+        for (shape, dof, curves) in [
+            (
+                json!({"polygon": {"center": [0, 0], "vertex": [10, 0], "sides": 6}}),
+                4,
+                7,
+            ),
+            (
+                json!({"slot": {"start": [0, 0], "end": [30, 10], "radius": 4}}),
+                5,
+                4,
+            ),
+        ] {
+            let (r, mut s) = setup();
+            let undo = s.doc.undo_labels().len();
+            let res = draw_json(&r, &mut s, json!({"sketch": "S", "shape": shape}));
+            assert_eq!(s.doc.undo_labels().len(), undo + 1);
+            assert_eq!(res.entities.len(), curves, "{res:?}");
+            let st = r
+                .execute(
+                    &mut s,
+                    "sketch.status",
+                    json!({"sketch": "S"}),
+                    ExecOptions::default(),
+                )
+                .expect("status")
+                .result;
+            assert_eq!(st["dof"], dof, "{shape}: {st}");
+            assert_eq!(st["status_code"], "under_constrained", "{shape}: {st}");
+        }
+        let (r, mut s) = setup();
+        let bad = r.execute(
+            &mut s,
+            "sketch.draw",
+            json!({"sketch": "S", "shape": {"polygon": {"center": [0, 0], "vertex": [1, 0], "sides": 2}}}),
+            ExecOptions::default(),
+        );
+        assert!(bad.is_err());
+    }
+
+    /// Revue doc 19, R-108 : glisser une ligne (translation) et le bord d'un cercle
+    /// (rayon) ; lâcher un point sur un autre crée la coïncidence.
+    #[test]
+    fn drag_lines_circles_and_drop_on_points() {
+        let (r, mut s) = setup();
+        let l = draw_json(
+            &r,
+            &mut s,
+            json!({"sketch": "S", "shape": {"line": {"start": [0, 0], "end": [10, 0]}}}),
+        );
+        let c = draw_json(
+            &r,
+            &mut s,
+            json!({"sketch": "S", "shape": {"circle": {"center": [30, 0], "radius": 5}}}),
+        );
+        let undo = s.doc.undo_labels().len();
+        r.execute(
+            &mut s,
+            "sketch.drag_entity",
+            json!({"sketch": "S", "entity": l.entities[0], "from": [5, 0], "to": [5, 7]}),
+            ExecOptions::default(),
+        )
+        .expect("drag line");
+        r.execute(
+            &mut s,
+            "sketch.drag_entity",
+            json!({"sketch": "S", "entity": c.entities[0], "from": [35, 0], "to": [38, 0]}),
+            ExecOptions::default(),
+        )
+        .expect("drag circle");
+        assert_eq!(s.doc.undo_labels().len(), undo + 2);
+        let sk = sketch_of(&s.doc, "S").expect("sketch");
+        let (a, b) = sk
+            .line(gustave_sketch::LineId(EntityId(l.entities[0])))
+            .expect("line");
+        assert!(
+            (a.y - 7.0).abs() < 1e-6 && (b.y - 7.0).abs() < 1e-6,
+            "{a:?} {b:?}"
+        );
+        assert!((b.x - a.x - 10.0).abs() < 1e-6, "length kept");
+        let (center, radius) = sk
+            .circle(gustave_sketch::CircleId(EntityId(c.entities[0])))
+            .expect("circle");
+        assert!((radius - 8.0).abs() < 1e-6 && center.distance(Point2::new(30.0, 0.0)) < 1e-6);
+        // Dropping the line end on the circle centre.
+        let end = l.handle(Handle::End).expect("end");
+        let centre = c.handle(Handle::Center).expect("center");
+        r.execute(
+            &mut s,
+            "sketch.drag_point",
+            json!({"sketch": "S", "point": end, "to": [30, 0], "coincident_with": centre}),
+            ExecOptions::default(),
+        )
+        .expect("drop");
+        let sk = sketch_of(&s.doc, "S").expect("sketch");
+        assert!(sk.constraints().any(|(_, c)| matches!(c,
+            Constraint::Coincident { a, b } if a.0.0 == end && b.0.0 == centre)));
+        let p = sk.point(PointId(EntityId(end))).expect("end");
+        let q = sk.point(PointId(EntityId(centre))).expect("centre");
+        assert!(p.distance(q) < 1e-6);
     }
 }

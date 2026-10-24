@@ -121,6 +121,9 @@ pub mod codes {
     /// An angle between two lines outside ]0, 180[ degrees. Params: `key`,
     /// `value_deg`.
     pub const SKETCH_ANGLE_RANGE: &str = "sketch.angle_range";
+    /// Reference geometry (sketch origin, axes, projected edges) cannot be deleted,
+    /// trimmed or dragged. Params: `entity` (the first one refused).
+    pub const SKETCH_REFERENCE_GEOMETRY: &str = "sketch.reference_geometry";
 }
 
 /// A structured error: stable [`code`](Fault::code), named [`params`](Fault::params)

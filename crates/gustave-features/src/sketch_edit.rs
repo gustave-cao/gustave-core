@@ -709,9 +709,14 @@ pub fn constraints_for(
 fn deletion_set(s: &Sketch, ids: &[u32]) -> Result<BTreeSet<u32>, String> {
     let mut set = BTreeSet::new();
     for id in ids {
-        s.entity(EntityId(*id))
+        let e = s
+            .entity(EntityId(*id))
             .ok_or_else(|| format!("no entity {id}"))?;
-        set.insert(*id);
+        // Références externes (origine, axes, arêtes projetées) : jamais supprimées par
+        // l'utilisateur, ignorées dans une sélection mêlée (revue doc 19, R-102).
+        if !e.is_external() {
+            set.insert(*id);
+        }
     }
     // Courbes construites sur un point supprimé.
     for (eid, e) in s.entities() {
@@ -749,6 +754,18 @@ fn delete(s: &mut Session, p: DeleteParams) -> Result<DeleteResult, OpError> {
     }
     s.doc.recompute(&s.features);
     let (_, sketch) = sketch_obj(s, &p.sketch)?;
+    // Seules des références externes sélectionnées : refus explicite (revue doc 19).
+    if let Some(first) = p.entities.first() {
+        if p.entities
+            .iter()
+            .all(|id| sketch.is_external(EntityId(*id)))
+        {
+            return Err(crate::sketch_draw::reference_refused(
+                "sketch.delete",
+                *first,
+            ));
+        }
+    }
     let set =
         deletion_set(&sketch, &p.entities).map_err(|m| OpError::invalid("sketch.delete", m))?;
     for c in &p.constraints {
