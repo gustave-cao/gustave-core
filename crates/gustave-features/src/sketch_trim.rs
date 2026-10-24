@@ -481,7 +481,14 @@ fn extend_sketch(
         candidates.iter().rev().find(|(t, _, _)| *t < -1e-9)
     };
     let Some(&(_, p, cutter)) = hit else {
-        return Err(OpError::invalid(op, "no curve to extend the line to"));
+        return Err(OpError::InvalidParams {
+            op: op.to_string(),
+            fault: gustave_document::Fault::new(
+                gustave_document::codes::SKETCH_NOTHING_TO_EXTEND,
+                "no curve to extend the line to",
+            )
+            .with("entity", id.0),
+        });
     };
     let np = s.add_point(p);
     let (keep, old) = if at_end { (start, end) } else { (end, start) };

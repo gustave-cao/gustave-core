@@ -71,6 +71,39 @@ impl<'a> EvalContext<'a> {
         expr.evaluate(&resolver).map_err(|e| e.to_string())
     }
 
+    /// [`EvalContext::eval_expr`] with a structured error (codes `expr.*` of ADR-0021),
+    /// so that an interface words its own sentence (review doc 19, R-1127).
+    pub fn eval_expr_fault(&self, src: &str) -> Result<Quantity, crate::Fault> {
+        let parsed = crate::index::parsed_expr(src);
+        let expr = match parsed.expr.as_ref() {
+            Ok(e) => e,
+            // Erreur de syntaxe (chemin rare) : relue pour en avoir la forme structurée.
+            Err(m) => {
+                return Err(match gustave_expr::parse(src) {
+                    Err(e) => crate::expr_fault(&gustave_expr::ExprError::Parse(e)),
+                    Ok(_) => crate::Fault::new(crate::codes::EXPR_SYNTAX, m.clone()),
+                }
+                .with("source", src));
+            }
+        };
+        expr.evaluate(&CtxResolver(self))
+            .map_err(|e| crate::expr_fault(&gustave_expr::ExprError::Eval(e)))
+    }
+
+    /// [`EvalContext::eval_value`] with a structured error ([`EvalContext::eval_expr_fault`]).
+    pub fn eval_value_fault(&self, v: &Value) -> Result<Value, crate::Fault> {
+        match v {
+            Value::Expr(src) => self.eval_expr_fault(src).map(|q| {
+                if q.dimension().is_none() {
+                    Value::Real(q.base_value())
+                } else {
+                    Value::Quantity(q)
+                }
+            }),
+            other => Ok(other.clone()),
+        }
+    }
+
     /// Evaluates a property value: expressions are evaluated, other values are cloned.
     pub fn eval_value(&self, v: &Value) -> Result<Value, String> {
         match v {
@@ -158,7 +191,7 @@ impl Feature for ParameterFeature {
             )
             .with("key", "value")
         })?;
-        let value = ctx.eval_value(raw)?;
+        let value = ctx.eval_value_fault(raw)?;
         if let Some(Value::Text(unit)) = object.props.get("unit") {
             let expected = gustave_units::parse_unit_expr(unit)
                 .map_err(|e| e.to_string())?

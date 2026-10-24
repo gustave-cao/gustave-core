@@ -124,6 +124,9 @@ pub mod codes {
     /// Reference geometry (sketch origin, axes, projected edges) cannot be deleted,
     /// trimmed or dragged. Params: `entity` (the first one refused).
     pub const SKETCH_REFERENCE_GEOMETRY: &str = "sketch.reference_geometry";
+    /// « Extend » finds no curve in the prolongation of the line (review doc 19,
+    /// R-1127). Params: `entity`.
+    pub const SKETCH_NOTHING_TO_EXTEND: &str = "sketch.nothing_to_extend";
 }
 
 /// A structured error: stable [`code`](Fault::code), named [`params`](Fault::params)
