@@ -110,6 +110,9 @@ pub struct Document {
     /// Cached dependency map, dropped by every change that can alter it.
     pub(crate) deps: OnceLock<Arc<DepMap>>,
     pub(crate) journal: Journal,
+    /// Object whose dependants are not recomputed for now ([`Document::defer_dependants`]):
+    /// evaluation state, not saved, ignored by equality.
+    pub(crate) deferred: Option<ObjectId>,
 }
 
 impl PartialEq for Document {
@@ -209,6 +212,50 @@ impl Document {
     /// Evaluation state of an object.
     pub fn state(&self, id: ObjectId) -> ObjectState {
         self.states.get(&id).cloned().unwrap_or_default()
+    }
+
+    /// Defers the recompute of everything downstream of `root` (`None`: nothing is
+    /// deferred, the next [`Document::recompute`] catches up). Deferred objects that
+    /// become dirty stay `Dirty` and **keep their previous outputs**; `root` itself and
+    /// everything upstream are recomputed as usual.
+    ///
+    /// Conception (français) : pendant l'édition d'une esquisse déjà utilisée, chaque
+    /// trait validé ouvre un instant le contour ; recalculer l'aval à chaque trait met la
+    /// pièce en erreur au milieu du tracé (revue R-115) et coûte une reconstruction 3D par
+    /// clic (R-808). L'interface diffère donc l'aval de l'esquisse éditée et le rattrape à
+    /// « Terminer l'esquisse ». C'est un état d'évaluation, comme la barre de reprise
+    /// mais sans effacer les sorties : il n'est ni enregistré ni annulable.
+    pub fn defer_dependants(&mut self, root: Option<ObjectId>) {
+        self.deferred = root.filter(|id| self.objects.contains_key(id));
+    }
+
+    /// The object whose dependants are deferred ([`Document::defer_dependants`]).
+    pub fn deferred_root(&self) -> Option<ObjectId> {
+        self.deferred.filter(|id| self.objects.contains_key(id))
+    }
+
+    /// Objects whose recompute is deferred: every transitive dependant of
+    /// [`Document::deferred_root`] (empty when nothing is deferred).
+    pub fn deferred_objects(&self) -> HashSet<ObjectId> {
+        let mut out = HashSet::new();
+        let Some(root) = self.deferred_root() else {
+            return out;
+        };
+        let mut stack = self.users_of(root);
+        while let Some(cur) = stack.pop() {
+            if cur != root && out.insert(cur) {
+                stack.extend(self.users_of(cur));
+            }
+        }
+        out
+    }
+
+    /// `true` when the object is in error or blocked (no clone of the fault).
+    pub fn is_failed(&self, id: ObjectId) -> bool {
+        matches!(
+            self.states.get(&id),
+            Some(ObjectState::Error(_) | ObjectState::Blocked(_))
+        )
     }
 
     /// Evaluated outputs of an object (after recompute).

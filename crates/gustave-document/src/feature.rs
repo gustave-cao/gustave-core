@@ -102,6 +102,20 @@ pub trait Feature: Send + Sync {
     /// Evaluates the object. Errors must be human-readable: they are shown to the user.
     fn evaluate(&self, ctx: &EvalContext<'_>, object: &Object) -> Result<Outputs, crate::Fault>;
 
+    /// Whether `object` is still evaluated although its input `input` is in error or
+    /// blocked (default: `false`, the object is then `Blocked`). A feature returning
+    /// `true` reads no outputs from `input` (it has none) and must fall back on
+    /// something valid itself — e.g. the previous version of a body, the failed feature
+    /// being transparent like a suppressed one.
+    ///
+    /// Conception (français) : une fonction en erreur ne bloque que ce qui en dépend
+    /// réellement (revue R-801) ; c'est la fonction aval qui sait si elle peut s'en
+    /// passer, le recalcul générique ne le devine pas.
+    fn passes_failed_input(&self, doc: &Document, object: &Object, input: ObjectId) -> bool {
+        let _ = (doc, object, input);
+        false
+    }
+
     /// Called before an object of this kind is deleted through a deletion plan
     /// ([`FeatureRegistry::plan_delete`], used by `core.object.delete`): the feature may
     /// veto the deletion or extend it. Default: nothing.

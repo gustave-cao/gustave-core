@@ -55,10 +55,13 @@ impl Document {
     /// Recomputes every dirty object in dependency order. Independent objects of the same
     /// dependency level are evaluated in parallel. Objects below the rollback bar
     /// ([`Document::is_rolled_back`]) are not evaluated: their outputs are dropped and
-    /// their state stays `Dirty`; an evaluated object using one is `Blocked`.
+    /// their state stays `Dirty`; an evaluated object using one is `Blocked`. Objects
+    /// downstream of [`Document::deferred_root`] are not evaluated either: they stay
+    /// `Dirty` with their previous outputs.
     ///
     /// Objects caught in a dependency cycle are put in error with the cycle described;
-    /// objects whose inputs failed are `Blocked`. Errors never abort the whole pass.
+    /// objects whose inputs failed are `Blocked`, unless their feature passes the failed
+    /// input ([`crate::Feature::passes_failed_input`]). Errors never abort the whole pass.
     pub fn recompute(&mut self, registry: &FeatureRegistry) -> RecomputeReport {
         self.recompute_cancellable(registry, &CancelToken::new())
     }
@@ -82,11 +85,15 @@ impl Document {
             self.states.insert(*id, ObjectState::Dirty);
             self.outputs.remove(id);
         }
+        // Aval différé (édition d'esquisse, R-115) : reste `Dirty`, sorties conservées.
+        let deferred = self.deferred_objects();
         let dirty: HashSet<ObjectId> = self
             .objects
             .keys()
             .filter(|id| {
-                !rolled.contains(id) && !matches!(self.states.get(id), Some(ObjectState::Ok))
+                !rolled.contains(id)
+                    && !deferred.contains(id)
+                    && !matches!(self.states.get(id), Some(ObjectState::Ok))
             })
             .copied()
             .collect();
@@ -168,8 +175,11 @@ impl Document {
                 }
                 let obj = doc.objects.get(id)?;
                 let t0 = Instant::now();
+                let feature = registry.get(&obj.kind);
                 let failed_input = deps[id].iter().find_map(|d| match doc.states.get(d) {
-                    Some(ObjectState::Error(_) | ObjectState::Blocked(_)) => {
+                    Some(ObjectState::Error(_) | ObjectState::Blocked(_))
+                        if !feature.is_some_and(|f| f.passes_failed_input(doc, obj, *d)) =>
+                    {
                         doc.get(*d).map(|o| o.name.clone())
                     }
                     _ => None,
@@ -207,7 +217,7 @@ impl Document {
                         doc,
                         outputs: &outputs,
                     };
-                    let result = match registry.get(&obj.kind) {
+                    let result = match feature {
                         Some(f) => f.evaluate(&ctx, obj),
                         None => evaluate_generic(&ctx, obj),
                     };

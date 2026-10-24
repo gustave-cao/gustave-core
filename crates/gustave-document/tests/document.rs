@@ -381,6 +381,119 @@ fn aborted_group_rolls_everything_back() {
     assert!(!doc.in_group());
 }
 
+/// Feature that tolerates a failed `base` input (revue R-801) : it reads the value of
+/// `base` when present, else falls back on zero.
+struct Tolerant;
+
+impl Feature for Tolerant {
+    fn kind(&self) -> &'static str {
+        "test.tolerant"
+    }
+    fn evaluate(&self, ctx: &EvalContext<'_>, o: &Object) -> Result<Outputs, Fault> {
+        let v = match o.props.get("base") {
+            Some(Value::Ref(id)) => ctx.output(*id, "value").cloned(),
+            _ => None,
+        };
+        let mut out = Outputs::new();
+        out.insert(
+            "value".into(),
+            v.unwrap_or(Value::Quantity(Quantity::mm(0.0))),
+        );
+        Ok(out)
+    }
+    fn passes_failed_input(&self, _: &Document, o: &Object, input: ObjectId) -> bool {
+        matches!(o.props.get("base"), Some(Value::Ref(id)) if *id == input)
+    }
+}
+
+#[test]
+fn a_feature_may_pass_a_failed_input_instead_of_being_blocked() {
+    let mut doc = Document::new("test");
+    let mut reg = FeatureRegistry::default();
+    reg.register(Tolerant);
+    let bad = param("bad", "10 mm + 5 deg");
+    let other = param("other", "bad * 2");
+    let (bad_id, other_id) = (bad.id, other.id);
+    let tolerant = Object::new("test.tolerant", "tolerant")
+        .with("base", Value::Ref(bad_id))
+        .with("unused", Value::Ref(other_id));
+    let tid = tolerant.id;
+    doc.transact("p", "test", |tx| {
+        tx.add(bad)?;
+        tx.add(other)?;
+        tx.add(tolerant)?;
+        Ok::<_, DocError>(())
+    })
+    .expect("ok");
+    let r = doc.recompute(&reg);
+    // `other` really needs `bad`: blocked. `tolerant` passes `bad` but also uses the
+    // blocked `other`, which it does not tolerate: blocked by `other`.
+    assert!(matches!(doc.state(other_id), ObjectState::Blocked(_)));
+    assert!(
+        matches!(doc.state(tid), ObjectState::Blocked(ref f) if f.param_str("input") == Some("other")),
+        "{:?}",
+        doc.state(tid)
+    );
+    assert_eq!(r.errors.len(), 3);
+    doc.transact("t", "test", |tx| tx.set(tid, "unused", None))
+        .expect("ok");
+    let r = doc.recompute(&reg);
+    assert_eq!(r.errors.len(), 2, "{:?}", r.errors);
+    assert_eq!(doc.state(tid), ObjectState::Ok);
+    assert_eq!(
+        value_of(&doc, "tolerant"),
+        Some(Value::Quantity(Quantity::mm(0.0)))
+    );
+}
+
+#[test]
+fn deferred_dependants_keep_their_outputs_until_released() {
+    // Revue R-115 : l'aval d'un objet en cours d'édition n'est pas recalculé.
+    let mut doc = Document::new("test");
+    let reg = FeatureRegistry::default();
+    let a = param("a", "2 mm");
+    let aid = a.id;
+    doc.transact("p", "test", |tx| {
+        tx.add(a)?;
+        tx.add(param("b", "a * 2"))?;
+        tx.add(param("c", "b + 1 mm"))?;
+        tx.add(param("free", "1 mm"))?;
+        Ok::<_, DocError>(())
+    })
+    .expect("ok");
+    doc.recompute(&reg);
+    doc.defer_dependants(Some(aid));
+    assert_eq!(doc.deferred_objects().len(), 2);
+    doc.transact("e", "test", |tx| {
+        tx.set(aid, "value", Some(Value::Expr("1 mm + 1 deg".into())))
+    })
+    .expect("ok");
+    let r = doc.recompute(&reg);
+    assert_eq!(r.errors.len(), 1, "only `a` itself: {:?}", r.errors);
+    let b = doc.by_name("b").expect("b").id;
+    assert_eq!(doc.state(b), ObjectState::Dirty);
+    assert_eq!(
+        value_of(&doc, "b"),
+        Some(Value::Quantity(Quantity::mm(4.0)))
+    );
+    doc.transact("e", "test", |tx| {
+        tx.set(aid, "value", Some(Value::Expr("3 mm".into())))
+    })
+    .expect("ok");
+    doc.recompute(&reg);
+    assert_eq!(
+        value_of(&doc, "c"),
+        Some(Value::Quantity(Quantity::mm(5.0)))
+    );
+    doc.defer_dependants(None);
+    let r = doc.recompute(&reg);
+    assert_eq!(r.evaluated, 2);
+    assert_eq!(
+        value_of(&doc, "c"),
+        Some(Value::Quantity(Quantity::mm(7.0)))
+    );
+}
+
 struct Guarded;
 
 impl Feature for Guarded {
