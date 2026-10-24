@@ -31,6 +31,11 @@
 //!   numeric literal and only if it is a known unit symbol; compound units must be
 //!   written without spaces (`2 mm * 3` is `(2 mm) * 3`, `2 mm^2` is two square
 //!   millimetres while `2 mm ^ 2` is four).
+//! * Decimal comma: a comma directly between two digits of a number is a decimal
+//!   separator, so `12,5 mm` is `12.5 mm` and `1,5*L` is `1.5 * L`. Function arguments are
+//!   separated by `;` or by a comma that is not between two digits: `max(a, 2)`,
+//!   `max(1; 2)` and `max(1, 2)` take two arguments, `max(1,2)` takes one (`1.2`).
+//!   The pretty-printer writes `, ` between arguments, which reads back unchanged.
 //! * References: `d1`, `Sketch1.width`, `Bolt.length` (a unit name used elsewhere than
 //!   after a number is a reference: `2 * mm`).
 //! * Operators, loosest first: `c ? a : b`, `or`/`||`, `and`/`&&`, `not`/`!`,
@@ -40,7 +45,8 @@
 //! * Constants: `pi`, `true`, `false`.
 //! * Functions: `sin cos tan` (angle or dimensionless radians), `asin acos atan atan2`
 //!   (return angles), `sqrt abs min max hypot`, `round floor ceil` (optional step:
-//!   `round(x, 0.5 mm)`), `clamp(x, lo, hi)`, `if(c, a, b)`.
+//!   `round(x, 0.5 mm)`), `clamp(x, lo, hi)`, `if(c, a, b)`; `round(x; 0,5 mm)` is the
+//!   same call written with the French conventions.
 //!
 //! Reserved words: `and or not pi true false`.
 //!

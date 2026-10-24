@@ -342,3 +342,26 @@ proptest! {
         prop_assert!((got - expected).abs() <= 1e-9 * expected.abs().max(1.0));
     }
 }
+
+/// Revue doc 19, R-301 : virgule décimale et `;` entre les arguments.
+#[test]
+fn decimal_comma_and_semicolon_separator() {
+    let mm = |s: &str| {
+        eval_str(s, &())
+            .unwrap_or_else(|e| panic!("`{s}`: {e}"))
+            .value_in("mm")
+            .expect("mm")
+    };
+    assert!((mm("12,5 mm") - 12.5).abs() < 1e-12);
+    assert!((mm("25,4mm") - 25.4).abs() < 1e-12);
+    assert!((mm("1,5 * 2 mm") - 3.0).abs() < 1e-12);
+    assert!((mm("max(1 mm; 2,5 mm)") - 2.5).abs() < 1e-12);
+    assert!((mm("max(1 mm, 2,5 mm)") - 2.5).abs() < 1e-12);
+    assert!((mm("round(12,34 mm; 0,5 mm)") - 12.5).abs() < 1e-12);
+    // Entre deux chiffres sans espace, la virgule est décimale : un seul argument.
+    assert!(parse("atan2(1,2)").is_err());
+    assert!(parse("atan2(1, 2)").is_ok());
+    // Le texte réimprimé se relit à l'identique.
+    assert_roundtrip("max(1,5; 2)");
+    assert_eq!(p("max(1,5; 2)").to_string(), "max(1.5, 2)");
+}

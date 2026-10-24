@@ -216,20 +216,46 @@ impl FromStr for Quantity {
     type Err = UnitError;
 
     /// Parses a literal such as `"12.5 mm"`, `"1in"`, `"45°"`, `"3 N*m"` or `"-2e3 Pa"`.
+    /// A decimal comma is accepted (`"12,5 mm"`), see [`parse_number`].
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s = s.trim();
         let split = number_prefix_len(s);
         if split == 0 {
             return Err(UnitError::InvalidQuantity(s.to_string()));
         }
-        let value: f64 = s[..split]
-            .parse()
-            .map_err(|_| UnitError::InvalidQuantity(s.to_string()))?;
+        let value: f64 =
+            parse_number(&s[..split]).ok_or_else(|| UnitError::InvalidQuantity(s.to_string()))?;
         Quantity::new(value, &s[split..])
     }
 }
 
-/// Length of the leading numeric literal (sign, digits, decimal point, exponent).
+/// Parses a plain number written with a decimal point or a decimal comma (`"12.5"`,
+/// `"12,5"`, `"-1,5e3"`); `None` if the text is not a single finite number.
+///
+/// Conception : règle unique de la suite (revue doc 19, R-301) — une virgule placée entre
+/// deux chiffres est décimale. Une seule virgule est admise, jamais avec un point
+/// (`1,234.5` est refusé : pas de séparateur de milliers).
+pub fn parse_number(s: &str) -> Option<f64> {
+    let t = s.trim();
+    let b = t.as_bytes();
+    let v: f64 = match t.find(',') {
+        None => t.parse().ok()?,
+        Some(i) => {
+            let ok = t.matches(',').count() == 1
+                && !t.contains('.')
+                && i > 0
+                && b[i - 1].is_ascii_digit()
+                && b.get(i + 1).is_some_and(u8::is_ascii_digit);
+            if !ok {
+                return None;
+            }
+            t.replacen(',', ".", 1).parse().ok()?
+        }
+    };
+    v.is_finite().then_some(v)
+}
+
+/// Length of the leading numeric literal (sign, digits, decimal point or comma, exponent).
 pub(crate) fn number_prefix_len(s: &str) -> usize {
     let b = s.as_bytes();
     let mut i = 0;
@@ -237,7 +263,11 @@ pub(crate) fn number_prefix_len(s: &str) -> usize {
         i += 1;
     }
     let start_digits = i;
-    while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+    while i < b.len()
+        && (b[i].is_ascii_digit()
+            || b[i] == b'.'
+            || (b[i] == b',' && i > start_digits && b.get(i + 1).is_some_and(u8::is_ascii_digit)))
+    {
         i += 1;
     }
     if i == start_digits {
@@ -278,6 +308,15 @@ mod tests {
         let q: Quantity = "42".parse().expect("valid");
         assert_eq!(q, Quantity::scalar(42.0));
         assert!("mm".parse::<Quantity>().is_err());
+        // R-301 : virgule décimale.
+        let q: Quantity = "12,5 mm".parse().expect("12,5 mm");
+        assert!((q.value_in("mm").expect("mm") - 12.5).abs() < 1e-12);
+        assert_eq!(parse_number("25,4"), Some(25.4));
+        assert_eq!(parse_number(" -1,5e3 "), Some(-1500.0));
+        assert_eq!(parse_number("12.5"), Some(12.5));
+        for bad in ["1,2,3", "1,234.5", ",5", "5,", "abc", "inf", "NaN"] {
+            assert_eq!(parse_number(bad), None, "{bad}");
+        }
         assert!("12 parsecs".parse::<Quantity>().is_err());
     }
 

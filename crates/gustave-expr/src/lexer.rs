@@ -111,7 +111,8 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             i = scan_number(bytes, i);
             let text = &src[start..i];
             let span = Span::new(start, i);
-            let value: f64 = text.parse().map_err(|_| {
+            // Virgule décimale (`12,5`) : même valeur que `12.5`.
+            let value: f64 = text.replace(',', ".").parse().map_err(|_| {
                 ParseError::new(ParseErrorKind::InvalidNumber(text.to_string()), span)
             })?;
             if !value.is_finite() {
@@ -149,7 +150,8 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             '^' => (TokenKind::Caret, 1),
             '(' => (TokenKind::LParen, 1),
             ')' => (TokenKind::RParen, 1),
-            ',' => (TokenKind::Comma, 1),
+            // `;` sépare aussi les arguments (la virgule entre deux chiffres est décimale).
+            ',' | ';' => (TokenKind::Comma, 1),
             '.' => (TokenKind::Dot, 1),
             '?' => (TokenKind::Question, 1),
             ':' => (TokenKind::Colon, 1),
@@ -186,13 +188,22 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
     Ok(tokens)
 }
 
-/// Scans `digits ['.' digits] [('e'|'E') ['+'|'-'] digits]` (or `'.' digits ...`).
+/// Scans `digits [('.'|',') digits] [('e'|'E') ['+'|'-'] digits]` (or `'.' digits ...`).
+///
+/// A comma directly between two digits of a number is a decimal comma (`12,5`); a comma
+/// anywhere else separates function arguments.
 fn scan_number(b: &[u8], mut i: usize) -> usize {
     let digit = |j: usize| b.get(j).is_some_and(|c| c.is_ascii_digit());
+    let had_int = digit(i);
     while digit(i) {
         i += 1;
     }
-    if b.get(i) == Some(&b'.') && digit(i + 1) {
+    let sep = match b.get(i) {
+        Some(b'.') => true,
+        Some(b',') => had_int,
+        _ => false,
+    };
+    if sep && digit(i + 1) {
         i += 1;
         while digit(i) {
             i += 1;
@@ -246,6 +257,47 @@ mod tests {
             vec![TokenKind::Number(1.0), TokenKind::Dot, TokenKind::Eof]
         );
         assert!(lex("1e999").is_err());
+    }
+
+    #[test]
+    fn decimal_comma() {
+        assert_eq!(kinds("12,5"), vec![TokenKind::Number(12.5), TokenKind::Eof]);
+        assert_eq!(
+            kinds("1,5e3"),
+            vec![TokenKind::Number(1500.0), TokenKind::Eof]
+        );
+        // Une virgule suivie d'une espace, ou après un nom, sépare des arguments.
+        assert_eq!(
+            kinds("1, 5"),
+            vec![
+                TokenKind::Number(1.0),
+                TokenKind::Comma,
+                TokenKind::Number(5.0),
+                TokenKind::Eof
+            ]
+        );
+        assert_eq!(
+            kinds("a,5"),
+            vec![
+                TokenKind::Ident("a".into()),
+                TokenKind::Comma,
+                TokenKind::Number(5.0),
+                TokenKind::Eof
+            ]
+        );
+        assert_eq!(
+            kinds("1;5"),
+            vec![
+                TokenKind::Number(1.0),
+                TokenKind::Comma,
+                TokenKind::Number(5.0),
+                TokenKind::Eof
+            ]
+        );
+        assert_eq!(
+            kinds("1,"),
+            vec![TokenKind::Number(1.0), TokenKind::Comma, TokenKind::Eof]
+        );
     }
 
     #[test]

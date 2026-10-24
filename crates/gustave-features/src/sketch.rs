@@ -361,7 +361,7 @@ pub(crate) fn check_solvable(
 pub fn dim_source(text: &str, angular: bool) -> String {
     let t = text.trim();
     let t = t.strip_prefix('=').map(str::trim).unwrap_or(t);
-    if t.parse::<f64>().is_ok() {
+    if gustave_units::parse_number(t).is_some() {
         format!("{t} {}", if angular { "deg" } else { "mm" })
     } else {
         t.to_string()

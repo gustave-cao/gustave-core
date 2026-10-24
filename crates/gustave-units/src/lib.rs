@@ -16,5 +16,5 @@ mod quantity;
 mod registry;
 
 pub use dimension::Dimension;
-pub use quantity::{Quantity, UnitError};
+pub use quantity::{Quantity, UnitError, parse_number};
 pub use registry::{Unit, UnitExpr, lookup_unit, parse_unit_expr};
