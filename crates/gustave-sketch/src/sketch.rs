@@ -1,6 +1,6 @@
 //! The [`Sketch`] container: parameters, entities and constraints.
 
-use crate::constraint::Constraint;
+use crate::constraint::{Constraint, EdgeTarget};
 use crate::entity::{Entity, EntityKind};
 use crate::equation::{EqKind, EqSource, Equation, Rad, SlotBuilder};
 use crate::error::SketchError;
@@ -532,7 +532,85 @@ impl Sketch {
             C::ArcAngle { arc, .. } => self.arc(arc).ok()?.sweep,
             C::Radius { circle, .. } => self.radius(circle).ok()?,
             C::Diameter { circle, .. } => 2.0 * self.radius(circle).ok()?,
+            // Bords qui se chevauchent (plus proches) : écart négatif.
+            C::EdgeDistance { .. } => self.edge_signed_gap(c)?,
             _ => return None,
+        })
+    }
+
+    /// Centre and radius of a circle or arc.
+    pub fn circular_geometry(&self, c: CircularId) -> Option<(Point2, f64)> {
+        match c {
+            CircularId::Circle(id) => self.circle(id).ok(),
+            CircularId::Arc(id) => self.arc(id).ok().map(|a| (a.center, a.radius)),
+        }
+    }
+
+    /// Gap of an [`Constraint::EdgeDistance`] (same formula as its equation).
+    fn edge_signed_gap(&self, c: &Constraint) -> Option<f64> {
+        let Constraint::EdgeDistance {
+            circle, to, max, ..
+        } = *c
+        else {
+            return None;
+        };
+        let (c1, r1) = self.circular_geometry(circle)?;
+        let k = if max { 1.0 } else { -1.0 };
+        Some(match to {
+            EdgeTarget::Point(p) => self.point(p).ok()?.distance(c1) + k * r1,
+            EdgeTarget::Circle(o) => {
+                let (c2, r2) = self.circular_geometry(o)?;
+                c2.distance(c1) + k * (r1 + r2)
+            }
+            EdgeTarget::Line(l) => {
+                let (a, b) = self.line(l).ok()?;
+                let d = b - a;
+                let len = d.length();
+                let dist = if len < 1e-12 {
+                    c1.distance(a)
+                } else {
+                    (d.x * (c1.y - a.y) - d.y * (c1.x - a.x)).abs() / len
+                };
+                dist + k * r1
+            }
+        })
+    }
+
+    /// The two points an [`Constraint::EdgeDistance`] measures between: on the edge of
+    /// the circle and on the other item (point, foot on the line, edge of the other
+    /// circle), along the line through the centre.
+    pub fn edge_points(&self, c: &Constraint) -> Option<(Point2, Point2)> {
+        let Constraint::EdgeDistance {
+            circle, to, max, ..
+        } = *c
+        else {
+            return None;
+        };
+        let (c1, r1) = self.circular_geometry(circle)?;
+        let unit = |d: Vec2, fallback: Vec2| d.normalized().unwrap_or(fallback);
+        let (target, r2) = match to {
+            EdgeTarget::Point(p) => (self.point(p).ok()?, 0.0),
+            EdgeTarget::Circle(o) => self.circular_geometry(o)?,
+            EdgeTarget::Line(l) => {
+                let (a, b) = self.line(l).ok()?;
+                let d = b - a;
+                let l2 = d.length_squared();
+                let foot = if l2 < 1e-24 {
+                    a
+                } else {
+                    a + d * ((c1 - a).dot(d) / l2)
+                };
+                let normal = unit(Vec2::new(-d.y, d.x), Vec2::new(0.0, 1.0));
+                let u = unit(foot - c1, normal);
+                let e1 = if max { c1 - u * r1 } else { c1 + u * r1 };
+                return Some((e1, foot));
+            }
+        };
+        let u = unit(target - c1, Vec2::new(1.0, 0.0));
+        Some(if max {
+            (c1 - u * r1, target + u * r2)
+        } else {
+            (c1 + u * r1, target - u * r2)
         })
     }
 
@@ -576,6 +654,10 @@ impl Sketch {
                 CircularId::Circle(id) => self.circle(id).ok()?.0,
                 CircularId::Arc(id) => self.arc(id).ok()?.center,
             },
+            C::EdgeDistance { .. } => {
+                let (a, b) = self.edge_points(c)?;
+                a.midpoint(b)
+            }
             _ => return None,
         })
     }
@@ -689,6 +771,21 @@ impl Sketch {
                 if !(value.is_finite() && value > 0.0 && value < std::f64::consts::TAU) {
                     return Err(SketchError::InvalidValue(value));
                 }
+            }
+            C::EdgeDistance {
+                circle, to, value, ..
+            } => {
+                self.check_circular(circle)?;
+                match to {
+                    EdgeTarget::Point(p) => {
+                        self.point_params(p)?;
+                    }
+                    EdgeTarget::Line(l) => {
+                        self.line_points(l)?;
+                    }
+                    EdgeTarget::Circle(o) => self.check_circular(o)?,
+                }
+                check_finite(value)?;
             }
         }
         Ok(())
@@ -1069,6 +1166,50 @@ impl Sketch {
                         oriented: false,
                     },
                 );
+            }
+            C::EdgeDistance {
+                circle,
+                to,
+                max,
+                value,
+            } => {
+                let mut sb = SlotBuilder::default();
+                let (c1, r1) = self.circ(&mut sb, circle);
+                let k = if max { 1.0 } else { -1.0 };
+                let kind = match to {
+                    EdgeTarget::Point(p) => EqKind::EdgeGap {
+                        c1,
+                        r1,
+                        q: sb.point(self.pp(p)),
+                        r2: None,
+                        k,
+                        c: value,
+                    },
+                    EdgeTarget::Circle(o) => {
+                        let (q, r2) = self.circ(&mut sb, o);
+                        EqKind::EdgeGap {
+                            c1,
+                            r1,
+                            q,
+                            r2: Some(r2),
+                            k,
+                            c: value,
+                        }
+                    }
+                    EdgeTarget::Line(l) => {
+                        let (a, b) = self.line_pp(l);
+                        let (a, b) = (sb.point(a), sb.point(b));
+                        EqKind::LineGap {
+                            a,
+                            b,
+                            center: c1,
+                            r: r1,
+                            k,
+                            c: value,
+                        }
+                    }
+                };
+                push(sb, kind);
             }
             C::Symmetric { a, b, axis } => {
                 let (pa, pb) = (self.pp(a), self.pp(b));

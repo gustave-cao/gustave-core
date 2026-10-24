@@ -36,7 +36,7 @@ mod sketch;
 mod solver;
 mod suggest;
 
-pub use constraint::Constraint;
+pub use constraint::{Constraint, EdgeTarget};
 pub use entity::{Entity, EntityKind};
 pub use error::SketchError;
 pub use ids::{ArcId, CircleId, CircularId, ConstraintId, EntityId, LineId, ParamId, PointId};

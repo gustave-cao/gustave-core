@@ -830,3 +830,75 @@ fn constraints_shrinking_a_line_to_a_point_are_refused() {
     let l2 = s.add_line(b, c).unwrap();
     s.add_constraint(C::Vertical { line: l2 }).unwrap();
 }
+
+// Revue doc 19, R-110 : distances bord à bord (point, ligne, cercle) pilotables.
+#[test]
+fn edge_distances_drive_circles() {
+    use gustave_sketch::EdgeTarget;
+    let mut s = Sketch::new();
+    let c1 = s.add_fixed_point(p(0.0, 0.0));
+    let k1 = s.add_circle(c1, 5.0).unwrap();
+    let c2 = s.add_point(p(30.0, 1.0));
+    let k2 = s.add_circle(c2, 3.0).unwrap();
+    for (k, r) in [(k1, 5.0), (k2, 3.0)] {
+        s.add_constraint(C::Radius {
+            circle: k.into(),
+            value: r,
+        })
+        .unwrap();
+    }
+    let a = s.add_fixed_point(p(-50.0, -20.0));
+    let b = s.add_fixed_point(p(50.0, -20.0));
+    let l = s.add_line(a, b).unwrap();
+    // Nearest edges of the two circles 12 mm apart, centres on a horizontal.
+    let gap = s
+        .add_constraint(C::EdgeDistance {
+            circle: k1.into(),
+            to: EdgeTarget::Circle(k2.into()),
+            max: false,
+            value: 12.0,
+        })
+        .unwrap();
+    s.add_constraint(C::VerticalDistance {
+        a: c1,
+        b: c2,
+        value: 0.0,
+    })
+    .unwrap();
+    assert!(s.solve().converged);
+    let x2 = s.point(c2).unwrap();
+    assert!(close(x2, p(20.0, 0.0), 1e-6), "{x2:?}");
+    assert!((s.measure(s.constraint(gap).unwrap()).unwrap() - 12.0).abs() < 1e-6);
+    // Farthest edges: 28 = 20 + 5 + 3.
+    let far = C::EdgeDistance {
+        circle: k1.into(),
+        to: EdgeTarget::Circle(k2.into()),
+        max: true,
+        value: 0.0,
+    };
+    assert!((s.measure(&far).unwrap() - 28.0).abs() < 1e-6);
+    // Edge of the first circle to the fixed line y = -20: 15 mm (nearest), 25 (farthest).
+    let to_line = |max| C::EdgeDistance {
+        circle: k1.into(),
+        to: EdgeTarget::Line(l),
+        max,
+        value: 0.0,
+    };
+    assert!((s.measure(&to_line(false)).unwrap() - 15.0).abs() < 1e-6);
+    assert!((s.measure(&to_line(true)).unwrap() - 25.0).abs() < 1e-6);
+    let (e1, e2) = s.edge_points(&to_line(false)).unwrap();
+    assert!((e1.y + 5.0).abs() < 1e-9 && (e2.y + 20.0).abs() < 1e-9);
+    // Point to edge: a point on the vertical through the centre, 4 mm from the edge.
+    let probe = s.add_point(p(0.5, 15.0));
+    let up = s.add_line(c1, probe).unwrap();
+    s.add_constraint(C::Vertical { line: up }).unwrap();
+    s.add_constraint(C::EdgeDistance {
+        circle: k1.into(),
+        to: EdgeTarget::Point(probe),
+        max: false,
+        value: 4.0,
+    })
+    .unwrap();
+    assert!(s.solve().converged);
+    assert!(close(s.point(probe).unwrap(), p(0.0, 9.0), 1e-6));
+}
