@@ -116,6 +116,7 @@ impl Sketch {
         self.entities.push(Some(Entity {
             kind,
             construction: false,
+            external: None,
         }));
         EntityId((self.entities.len() - 1) as u32)
     }

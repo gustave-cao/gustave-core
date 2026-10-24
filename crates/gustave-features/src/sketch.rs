@@ -132,7 +132,21 @@ impl Feature for SketchFeature {
     }
 
     fn evaluate(&self, ctx: &EvalContext<'_>, object: &Object) -> Result<Outputs, Fault> {
-        let mut sketch = load_sketch(object)?;
+        let sketch = load_sketch(object)?;
+        self.evaluate_sketch(ctx, object, sketch)
+    }
+}
+
+impl SketchFeature {
+    /// Evaluates `object` with `sketch` in place of its stored `sketch` property: an
+    /// application refreshes the external reference geometry from its sources first
+    /// (edges of a part projected on the sketch plane), then solves as usual.
+    pub fn evaluate_sketch(
+        &self,
+        ctx: &EvalContext<'_>,
+        object: &Object,
+        mut sketch: Sketch,
+    ) -> Result<Outputs, Fault> {
         let (report, dims) = solve_checked(&mut sketch, object, |v| ctx.eval_value(v))?;
         let mut out = Outputs::new();
         out.insert("status".into(), Value::Text(status_text(&report)));

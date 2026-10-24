@@ -1199,17 +1199,39 @@ impl Sketch {
         opts: &SolverOptions,
     ) -> Result<SolveReport, SketchError> {
         let (px, py) = self.point_params(point)?;
-        if !(target.x.is_finite() && target.y.is_finite()) {
-            return Err(SketchError::NonFinite);
+        self.solve_with_targets_opts(&[(px, target.x), (py, target.y)], opts)
+    }
+
+    /// Like [`Sketch::solve_with_drag`], with several parameters pulled towards target
+    /// values at once (soft goals): dragging a whole line (its four coordinates) or the
+    /// rim of a circle (its radius, the centre held in place).
+    pub fn solve_with_targets(
+        &mut self,
+        targets: &[(ParamId, f64)],
+    ) -> Result<SolveReport, SketchError> {
+        self.solve_with_targets_opts(targets, &SolverOptions::default())
+    }
+
+    /// [`Sketch::solve_with_targets`] with explicit options.
+    pub fn solve_with_targets_opts(
+        &mut self,
+        targets: &[(ParamId, f64)],
+        opts: &SolverOptions,
+    ) -> Result<SolveReport, SketchError> {
+        for (p, t) in targets {
+            self.param(*p)?;
+            if !t.is_finite() {
+                return Err(SketchError::NonFinite);
+            }
         }
         let mut eqs = self.equations();
-        for (p, t) in [(px, target.x), (py, target.y)] {
+        for (p, t) in targets {
             let mut sb = crate::equation::SlotBuilder::default();
-            let a = sb.slot(p);
+            let a = sb.slot(*p);
             eqs.push(Equation {
                 source: EqSource::Drag,
                 params: sb.params,
-                kind: crate::equation::EqKind::Value { a, k: 1.0, c: t },
+                kind: crate::equation::EqKind::Value { a, k: 1.0, c: *t },
             });
         }
         let soft_opts = SolverOptions {
@@ -1218,8 +1240,9 @@ impl Sketch {
         };
         // Phase 1: prioritised drag iterations; phase 2: plain solve with diagnostics.
         let before = self.params.clone();
-        self.run(&eqs, 2, &soft_opts, true);
-        let report = self.run(&eqs[..eqs.len() - 2], 0, opts, false);
+        let n = targets.len();
+        self.run(&eqs, n, &soft_opts, true);
+        let report = self.run(&eqs[..eqs.len() - n], 0, opts, false);
         if !report.converged && opts.rollback_on_failure {
             self.params = before;
         }
