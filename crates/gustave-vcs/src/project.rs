@@ -199,7 +199,7 @@ fn key_order<'a>(text: &str, keys: impl Iterator<Item = &'a String>) -> HashMap<
 /// `project.toml`.
 pub fn project_to_toml(doc: &Document) -> String {
     let m = &doc.meta;
-    let mut s = String::from("# Gustave project — https://github.com/gustave-cad\n[document]\n");
+    let mut s = String::from("# Gustave project — https://github.com/gustave-cao\n[document]\n");
     s.push_str(&format!("id = {}\n", toml_emit::string(&m.id.to_string())));
     s.push_str(&format!("title = {}\n", toml_emit::string(&m.title)));
     s.push_str(&format!("schema_version = {}\n", m.schema_version));
