@@ -252,10 +252,21 @@ impl Toolkit {
     }
 }
 
-/// Parses the command line and runs it with the given toolkit.
+/// Parses the command line and runs it with the given toolkit (`--version` prints the
+/// version of `gustave-cli`; applications use [`main_with_version`]).
 pub fn main_with(tk: Toolkit) -> ExitCode {
+    main_with_version(tk, env!("CARGO_PKG_VERSION"))
+}
+
+/// Like [`main_with`], with the version printed by `--version` (an application passes
+/// its own `env!("CARGO_PKG_VERSION")`, e.g. `0.1.0-alpha.1`).
+pub fn main_with_version(tk: Toolkit, version: &'static str) -> ExitCode {
     use clap::{CommandFactory, FromArgMatches};
-    let matches = Cli::command().name(tk.name).bin_name(tk.name).get_matches();
+    let matches = Cli::command()
+        .name(tk.name)
+        .bin_name(tk.name)
+        .version(version)
+        .get_matches();
     let cli = match Cli::from_arg_matches(&matches) {
         Ok(c) => c,
         Err(e) => e.exit(),
