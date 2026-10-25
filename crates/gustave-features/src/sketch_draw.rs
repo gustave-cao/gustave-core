@@ -315,6 +315,15 @@ pub struct DrawParams {
     /// By default, a gap proportional to the shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimension_gap: Option<f64>,
+    /// Point (mm, sketch coordinates) the typed dimensions are placed toward: the cursor
+    /// (revue doc 19, lot F, R-1118). By default, below and to the right of the shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension_toward: Option<[f64; 2]>,
+    /// Visible area `[min x, min y, max x, max y]` (mm): a typed dimension that would be
+    /// placed outside goes to the other side of the shape, so that it is never cut by the
+    /// edge of the view (revue doc 19, lot F, R-1118).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension_within: Option<[f64; 4]>,
 }
 
 impl DrawParams {
@@ -887,7 +896,33 @@ fn with_value(c: Constraint, v: f64) -> Constraint {
 /// `dimpos_<n>` of the typed dimensions of a drawn shape (solved geometry `sketch`):
 /// widths below the shape, heights at its right, lengths beside the line, at a gap
 /// proportional to the shape (revue doc 19, R-118).
-fn typed_placements(sketch: &Sketch, out: &DrawResult, gap: Option<f64>) -> Vec<(String, Value)> {
+/// Side of a typed dimension (R-1118, lot F): `preferred` unless `toward` points to the
+/// other side, then the other side when the chosen one falls outside `within` and the
+/// other one does not.
+fn pick_side(
+    first: Point2,
+    second: Point2,
+    toward_second: Option<bool>,
+    within: Option<[f64; 4]>,
+) -> Point2 {
+    let inside = |p: Point2| {
+        within.is_none_or(|[x0, y0, x1, y1]| p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1)
+    };
+    let (chosen, other) = if toward_second == Some(true) {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    if !inside(chosen) && inside(other) {
+        other
+    } else {
+        chosen
+    }
+}
+
+fn typed_placements(sketch: &Sketch, out: &DrawResult, p: &DrawParams) -> Vec<(String, Value)> {
+    let (gap, toward, within) = (p.dimension_gap, p.dimension_toward, p.dimension_within);
+    let toward = toward.map(|[x, y]| Point2::new(x, y));
     let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
     let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
     for id in &out.entities {
@@ -915,16 +950,37 @@ fn typed_placements(sketch: &Sketch, out: &DrawResult, gap: Option<f64>) -> Vec<
             continue;
         };
         let pt = |p: PointId| sketch.point(p).ok();
+        // Côté de la forme : vers le curseur, sinon sous la forme et à sa droite ; jamais
+        // hors de la zone visible quand l'autre côté y est (R-1118, lot F).
+        let centre = lo.midpoint(hi);
         let at = match *c {
-            Constraint::HorizontalDistance { a, b, .. } => pt(a)
-                .zip(pt(b))
-                .map(|(a, b)| Point2::new(a.midpoint(b).x, lo.y - gap)),
-            Constraint::VerticalDistance { a, b, .. } => pt(a)
-                .zip(pt(b))
-                .map(|(a, b)| Point2::new(hi.x + gap, a.midpoint(b).y)),
+            Constraint::HorizontalDistance { a, b, .. } => pt(a).zip(pt(b)).map(|(a, b)| {
+                let x = a.midpoint(b).x;
+                pick_side(
+                    Point2::new(x, lo.y - gap),
+                    Point2::new(x, hi.y + gap),
+                    toward.map(|t| t.y > centre.y),
+                    within,
+                )
+            }),
+            Constraint::VerticalDistance { a, b, .. } => pt(a).zip(pt(b)).map(|(a, b)| {
+                let y = a.midpoint(b).y;
+                pick_side(
+                    Point2::new(hi.x + gap, y),
+                    Point2::new(lo.x - gap, y),
+                    toward.map(|t| t.x < centre.x),
+                    within,
+                )
+            }),
             Constraint::Distance { a, b, .. } => pt(a).zip(pt(b)).and_then(|(a, b)| {
                 let n = gustave_math::Vec2::new(a.y - b.y, b.x - a.x).normalized()?;
-                Some(a.midpoint(b) + n * gap)
+                let m = a.midpoint(b);
+                // Curseur sur la ligne (ou presque) : côté par défaut.
+                let side = toward
+                    .map(|t| (t - m).dot(n))
+                    .filter(|d| d.abs() > 1e-9)
+                    .map(|d| d < 0.0);
+                Some(pick_side(m + n * gap, m - n * gap, side, within))
             }),
             _ => None,
         };
@@ -986,7 +1042,7 @@ fn draw(s: &mut Session, p: DrawParams) -> Result<DrawResult, OpError> {
     // l'affichage les rangerait au bord de toute l'esquisse, loin de la forme.
     let mut props = props;
     if solved.is_ok() {
-        props.extend(typed_placements(&trial, &out, p.dimension_gap));
+        props.extend(typed_placements(&trial, &out, &p));
     }
     out.created = sketch_created(&before, &sketch, &p.sketch);
     let origin = s.origin.clone();
@@ -1635,5 +1691,74 @@ mod tests {
         let p = sk.point(PointId(EntityId(end))).expect("end");
         let q = sk.point(PointId(EntityId(centre))).expect("centre");
         assert!(p.distance(q) < 1e-6);
+    }
+
+    /// Revue doc 19, lot F (R-1118) : les cotes tapées vont du côté du curseur
+    /// (`dimension_toward`) et passent de l'autre côté quand le côté choisi sort de la
+    /// zone visible (`dimension_within`).
+    #[test]
+    fn typed_dimensions_follow_the_cursor_and_stay_in_view() {
+        // Position (absolue) de la cote `id` de l'esquisse `S`.
+        fn at(s: &Session, id: u32) -> Point2 {
+            let o = s.doc.by_name("S").expect("S");
+            let sk = sketch_of(&s.doc, "S").expect("sketch");
+            let c = sk
+                .constraint(gustave_sketch::ConstraintId(id))
+                .expect("dim");
+            let anchor = sk.dimension_anchor(c).expect("anchor");
+            match o.props.get(&format!("dimpos_{id}")) {
+                Some(Value::Json(j)) => Point2::new(
+                    anchor.x + j[0].as_f64().expect("x"),
+                    anchor.y + j[1].as_f64().expect("y"),
+                ),
+                other => panic!("{other:?}"),
+            }
+        }
+        let (r, mut s) = setup();
+        let rect = |extra: serde_json::Value| {
+            let mut p = json!({"sketch": "S", "shape": {"rectangle": {"corner": [0, 0], "opposite": [40, 20]}},
+                   "dimensions": [{"kind": "width", "value": "40"}, {"kind": "height", "value": "20"}],
+                   "dimension_gap": 5.0});
+            if let (Some(m), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+                m.extend(e.clone());
+            }
+            p
+        };
+        // Sans indication : largeur dessous, hauteur à droite (comportement d'origine).
+        let d = draw_json(&r, &mut s, rect(json!({})));
+        let (w, h) = (at(&s, d.dimensions[0]), at(&s, d.dimensions[1]));
+        assert!(
+            (w.y + 5.0).abs() < 1e-6 && (h.x - 45.0).abs() < 1e-6,
+            "{w:?} {h:?}"
+        );
+        // Curseur en haut à gauche : largeur dessus, hauteur à gauche.
+        let d = draw_json(&r, &mut s, rect(json!({"dimension_toward": [-10.0, 30.0]})));
+        let (w, h) = (at(&s, d.dimensions[0]), at(&s, d.dimensions[1]));
+        assert!(
+            (w.y - 25.0).abs() < 1e-6 && (h.x + 5.0).abs() < 1e-6,
+            "{w:?} {h:?}"
+        );
+        // Forme collée au bord droit et au bord bas de la vue : la hauteur passe à gauche
+        // et la largeur dessus, même sans curseur.
+        let d = draw_json(
+            &r,
+            &mut s,
+            rect(json!({"dimension_within": [-50.0, -2.0, 42.0, 60.0]})),
+        );
+        let (w, h) = (at(&s, d.dimensions[0]), at(&s, d.dimensions[1]));
+        assert!(
+            (w.y - 25.0).abs() < 1e-6 && (h.x + 5.0).abs() < 1e-6,
+            "{w:?} {h:?}"
+        );
+        // Ligne : la longueur va du côté du curseur.
+        let l = draw_json(
+            &r,
+            &mut s,
+            json!({"sketch": "S", "shape": {"line": {"start": [100, 0], "end": [120, 0]}},
+                   "dimensions": [{"kind": "length", "value": "20"}],
+                   "dimension_gap": 5.0, "dimension_toward": [110.0, -8.0]}),
+        );
+        let p = at(&s, l.dimensions[0]);
+        assert!((p.y + 5.0).abs() < 1e-6, "{p:?}");
     }
 }
