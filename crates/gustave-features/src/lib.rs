@@ -15,7 +15,8 @@ pub use sketch_draw::{
 };
 pub use sketch_edit::{
     ConstrainKind, ConstrainParams, DeleteParams, DeleteResult, DimensionKind, DimensionParams,
-    DimensionResult, SetDrivenParams, constraints_for, infer_dimension, measured_text,
+    DimensionResult, SetDrivenParams, constraint_candidates, constraints_for, infer_dimension,
+    measured_text,
 };
 
 use gustave_api::{Registry, Session};

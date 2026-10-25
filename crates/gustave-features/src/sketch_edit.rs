@@ -66,6 +66,8 @@ pub enum DimensionKind {
     /// Distance from the farthest edge of a circle or arc (to a point, a line or the
     /// farthest edge of another circle or arc).
     MaxDistance,
+    /// Developed length of an arc (revue doc 19, vague de contrôle, R-1121).
+    ArcLength,
 }
 
 /// Parameters of `sketch.dimension`.
@@ -215,6 +217,10 @@ pub fn infer_dimension(
                 value: 1.0,
             },
             (K::Angle, CircularId::Arc(arc)) => Constraint::ArcAngle {
+                arc: *arc,
+                value: 1.0,
+            },
+            (K::ArcLength, CircularId::Arc(arc)) => Constraint::ArcLength {
                 arc: *arc,
                 value: 1.0,
             },
@@ -485,6 +491,7 @@ fn gustave_sketch_value_mut(c: &mut Constraint) -> Option<&mut f64> {
         | Constraint::Diameter { value, .. }
         | Constraint::Inclination { value, .. }
         | Constraint::ArcAngle { value, .. }
+        | Constraint::ArcLength { value, .. }
         | Constraint::EdgeDistance { value, .. } => Some(value),
         _ => None,
     }
@@ -592,6 +599,23 @@ impl ConstrainParams {
 /// The constraints `kind` adds to a selection (in order, without duplicates of existing
 /// ones). Pure: used by the operation and by the interface to know which kinds apply.
 pub fn constraints_for(
+    s: &Sketch,
+    kind: ConstrainKind,
+    entities: &[u32],
+) -> Result<Vec<Constraint>, String> {
+    let mut out = constraint_candidates(s, kind, entities)?;
+    // Pas de doublon d'une contrainte déjà présente.
+    out.retain(|c| !s.constraints().any(|(_, x)| x == c));
+    if out.is_empty() {
+        return Err("these constraints are already there".into());
+    }
+    Ok(out)
+}
+
+/// The constraints `kind` makes of a selection, existing ones included: `Err` only when
+/// the selection does not fit the kind. The interface tells a wrong selection from a
+/// constraint already there with it (revue doc 19, vague de contrôle, R-1114).
+pub fn constraint_candidates(
     s: &Sketch,
     kind: ConstrainKind,
     entities: &[u32],
@@ -738,12 +762,7 @@ pub fn constraints_for(
             }
         }
     }
-    // Pas de doublon d'une contrainte déjà présente.
-    out.retain(|c| !s.constraints().any(|(_, x)| x == c));
     out.dedup();
-    if out.is_empty() {
-        return Err("these constraints are already there".into());
-    }
     Ok(out)
 }
 
