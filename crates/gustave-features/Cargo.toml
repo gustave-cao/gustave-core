@@ -14,6 +14,7 @@ gustave-document = { workspace = true }
 gustave-sketch = { workspace = true }
 gustave-math = { workspace = true }
 gustave-units = { workspace = true }
+gustave-expr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }

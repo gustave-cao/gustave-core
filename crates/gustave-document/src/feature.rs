@@ -36,6 +36,34 @@ impl EvalContext<'_> {
         let expr = gustave_expr::parse(src)?;
         Ok(expr.evaluate(&CtxResolver(&ctx))?)
     }
+
+    /// [`EvalContext::evaluate_detailed`] with `local` names resolved first (the named
+    /// dimensions of a sketch inside that sketch, revue doc 19 lot I1, ADR-0024).
+    pub fn evaluate_detailed_with(
+        doc: &Document,
+        src: &str,
+        local: &dyn Fn(&str) -> Option<Quantity>,
+    ) -> Result<Quantity, gustave_expr::ExprError> {
+        let ctx = EvalContext {
+            doc,
+            outputs: &doc.outputs,
+        };
+        let expr = gustave_expr::parse(src)?;
+        Ok(expr.evaluate(&LocalResolver(&ctx, local))?)
+    }
+
+    /// [`EvalContext::evaluate_in`] with `local` names resolved first (ADR-0024).
+    pub fn evaluate_in_with(
+        doc: &Document,
+        src: &str,
+        local: &dyn Fn(&str) -> Option<Quantity>,
+    ) -> Result<Quantity, String> {
+        EvalContext {
+            doc,
+            outputs: &doc.outputs,
+        }
+        .eval_expr_with(src, local)
+    }
 }
 
 impl<'a> EvalContext<'a> {
@@ -104,6 +132,37 @@ impl<'a> EvalContext<'a> {
         }
     }
 
+    /// [`EvalContext::eval_expr`] with `local` names resolved before the document's
+    /// (ADR-0024: the named dimensions of a sketch, inside that sketch).
+    pub fn eval_expr_with(
+        &self,
+        src: &str,
+        local: &dyn Fn(&str) -> Option<Quantity>,
+    ) -> Result<Quantity, String> {
+        let parsed = crate::index::parsed_expr(src);
+        let expr = parsed.expr.as_ref().map_err(Clone::clone)?;
+        expr.evaluate(&LocalResolver(self, local))
+            .map_err(|e| e.to_string())
+    }
+
+    /// [`EvalContext::eval_value`] with `local` names resolved first (ADR-0024).
+    pub fn eval_value_with(
+        &self,
+        v: &Value,
+        local: &dyn Fn(&str) -> Option<Quantity>,
+    ) -> Result<Value, String> {
+        match v {
+            Value::Expr(src) => self.eval_expr_with(src, local).map(|q| {
+                if q.dimension().is_none() {
+                    Value::Real(q.base_value())
+                } else {
+                    Value::Quantity(q)
+                }
+            }),
+            other => Ok(other.clone()),
+        }
+    }
+
     /// Evaluates a property value: expressions are evaluated, other values are cloned.
     pub fn eval_value(&self, v: &Value) -> Result<Value, String> {
         match v {
@@ -116,6 +175,15 @@ impl<'a> EvalContext<'a> {
             }),
             other => Ok(other.clone()),
         }
+    }
+}
+
+/// Resolver trying `local` names first, then the document (ADR-0024).
+struct LocalResolver<'c, 'a, 'l>(&'c EvalContext<'a>, &'l dyn Fn(&str) -> Option<Quantity>);
+
+impl gustave_expr::Resolver for LocalResolver<'_, '_, '_> {
+    fn resolve(&self, path: &str) -> Option<Quantity> {
+        (self.1)(path).or_else(|| self.0.resolve_path(path))
     }
 }
 

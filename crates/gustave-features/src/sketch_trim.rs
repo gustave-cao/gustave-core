@@ -522,6 +522,7 @@ fn run_edit(
     }
     s.doc.recompute(&s.features);
     let (oid, mut trial) = sketch_obj(s, &p.sketch)?;
+    let trial_base = trial.clone();
     let was_error = matches!(s.doc.state(oid), gustave_document::ObjectState::Error(_));
     let at = Point2::new(p.at[0], p.at[1]);
     // Essai à blanc : refusé si l'esquisse ne se résoudrait plus.
@@ -534,7 +535,7 @@ fn run_edit(
     for c in &removed {
         object.props.shift_remove(&format!("dim_{}", c.0));
     }
-    if let Err(m) = solve_checked(&mut trial, &object, |v| eval_in(&s.doc, v)) {
+    if let Err(m) = solve_checked(&mut trial, &object, |v, l| eval_in(&s.doc, v, l)) {
         if !was_error {
             return Err(crate::sketch::would_break(
                 format!("this would break the sketch: {m}"),
@@ -542,11 +543,20 @@ fn run_edit(
             ));
         }
     }
+    let snapshot = s.doc.get(oid).cloned();
+    let outputs = s.doc.outputs(oid).cloned();
     edit(s, &p.sketch, label, |sk_, props| {
         let (res, removed) = f(sk_, EntityId(p.entity), at)?;
+        let ids: std::collections::BTreeSet<u32> = removed.iter().map(|c| c.0).collect();
         for c in removed {
             props.push((format!("dim_{}", c.0), None));
             props.push((format!("dimpos_{}", c.0), None));
+        }
+        // Cotes nommées supprimées : leurs utilisatrices gardent la valeur (lot I1).
+        if let Some(o) = &snapshot {
+            let (unlink, _) =
+                crate::sketch_refs::unlink_removed(o, outputs.as_ref(), &trial_base, &ids);
+            props.extend(unlink);
         }
         Ok(res)
     })

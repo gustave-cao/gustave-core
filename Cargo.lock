@@ -453,6 +453,7 @@ dependencies = [
  "divan",
  "gustave-api",
  "gustave-document",
+ "gustave-expr",
  "gustave-math",
  "gustave-sketch",
  "gustave-units",

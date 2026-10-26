@@ -6,6 +6,7 @@
 mod sketch;
 pub mod sketch_draw;
 pub mod sketch_edit;
+pub mod sketch_refs;
 pub mod sketch_trim;
 
 pub use sketch::{SKETCH_KIND, SketchFeature, dim_source, register_sketch_ops, sketch_created};
@@ -36,6 +37,7 @@ pub fn full_registry() -> Registry {
     register_draw_ops(&mut r);
     sketch_edit::register_edit_ops(&mut r);
     sketch_trim::register_trim_ops(&mut r);
+    sketch_refs::register_ref_ops(&mut r);
     r
 }
 

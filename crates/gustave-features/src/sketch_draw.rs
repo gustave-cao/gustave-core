@@ -37,6 +37,10 @@ use std::collections::BTreeMap;
 pub const MIN_SIZE: f64 = 1e-9;
 
 /// Geometry of the entity to draw (world coordinates in mm).
+///
+/// Modes de construction (revue doc 19, lot I1, R-1701) : chaque mode d'un outil se ramène
+/// à l'une de ces formes ; les variantes et les champs ajoutés ont une valeur par défaut,
+/// les requêtes déjà écrites (scripts, journaux) se relisent à l'identique.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Shape {
@@ -52,13 +56,40 @@ pub enum Shape {
         /// End `[x, y]`.
         end: [f64; 2],
     },
+    /// A line drawn from its middle: the segment from `2 middle - end` to `end`, with a
+    /// point at its middle (handle `center`, `Midpoint` constraint).
+    MidLine {
+        /// Middle `[x, y]` (handle `center`).
+        middle: [f64; 2],
+        /// End `[x, y]` (handle `end`; the start is its mirror image).
+        end: [f64; 2],
+    },
     /// An axis-aligned rectangle given by two opposite corners: 4 lines, coincident corners,
-    /// horizontal and vertical constraints (no dimension).
+    /// horizontal and vertical constraints (no dimension). `centered`: two construction
+    /// diagonals and a centre point at the middle of the first one (handle `center`).
     Rectangle {
         /// First corner `[x, y]` (handle `corner0`).
         corner: [f64; 2],
         /// Opposite corner `[x, y]` (handle `corner2`).
         opposite: [f64; 2],
+        /// Drawn from its centre (diagonals and centre point).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        centered: bool,
+    },
+    /// A rectangle at any angle: first side from `corner` to `next`, the opposite side at
+    /// the signed distance `height` on the left of it (negative: on the right). Opposite
+    /// sides parallel, first angle right. `centered`: construction diagonals and centre
+    /// point as for [`Shape::Rectangle`].
+    InclinedRectangle {
+        /// First corner `[x, y]` (handle `corner0`).
+        corner: [f64; 2],
+        /// Second corner `[x, y]` (handle `corner1`).
+        next: [f64; 2],
+        /// Signed length of the second side (mm, left of `corner` → `next` when positive).
+        height: f64,
+        /// Drawn from its centre (diagonals and centre point).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        centered: bool,
     },
     /// A full circle.
     Circle {
@@ -78,7 +109,9 @@ pub enum Shape {
     },
     /// A regular polygon: `sides` lines with coincident corners and equal lengths, their
     /// corners on a construction circle around `center` (handle `center`); `vertex` is
-    /// the first corner (handle `start`).
+    /// the first corner (handle `start`), the next one is handle `end`.
+    /// `circumscribed`: a second construction circle, inside, tangent to the sides (the
+    /// polygon is dimensioned across flats).
     Polygon {
         /// Centre `[x, y]`.
         center: [f64; 2],
@@ -86,6 +119,9 @@ pub enum Shape {
         vertex: [f64; 2],
         /// Number of sides (3 to 64).
         sides: u32,
+        /// Inner construction circle tangent to the sides.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        circumscribed: bool,
     },
     /// A straight slot: two half circles of radius `radius` centred on `start` and
     /// `end` (handles), joined by two tangent lines.
@@ -97,6 +133,29 @@ pub enum Shape {
         /// Radius (half the width, mm).
         radius: f64,
     },
+    /// A slot along an arc: its centre line goes counter-clockwise around `center` from
+    /// `start` to `end` (handles); two concentric arcs at `radius` on each side of it,
+    /// closed by two tangent half circles centred on `start` and `end`.
+    ArcSlot {
+        /// Centre of the centre-line arc `[x, y]` (handle `center`).
+        center: [f64; 2],
+        /// First end of the centre line `[x, y]` (handle `start`).
+        start: [f64; 2],
+        /// Second end of the centre line `[x, y]` (handle `end`, brought on the arc).
+        end: [f64; 2],
+        /// Half the width (mm).
+        radius: f64,
+    },
+}
+
+/// Corners of an inclined rectangle (see [`Shape::InclinedRectangle`]), counter-clockwise
+/// when `height` is positive.
+pub fn inclined_corners(corner: [f64; 2], next: [f64; 2], height: f64) -> Option<[[f64; 2]; 4]> {
+    let (a, b) = (pt(&corner), pt(&next));
+    let u = (b - a).normalized()?;
+    let n = gustave_math::Vec2::new(-u.y, u.x) * height;
+    let xy = |p: Point2| [p.x, p.y];
+    Some([corner, next, xy(b + n), xy(a + n)])
 }
 
 impl Shape {
@@ -104,31 +163,48 @@ impl Shape {
     pub fn name(&self) -> &'static str {
         match self {
             Shape::Point { .. } => "point",
-            Shape::Line { .. } => "line",
-            Shape::Rectangle { .. } => "rectangle",
+            Shape::Line { .. } | Shape::MidLine { .. } => "line",
+            Shape::Rectangle { .. } | Shape::InclinedRectangle { .. } => "rectangle",
             Shape::Circle { .. } => "circle",
             Shape::Arc { .. } => "arc",
             Shape::Polygon { .. } => "polygon",
-            Shape::Slot { .. } => "slot",
+            Shape::Slot { .. } | Shape::ArcSlot { .. } => "slot",
         }
     }
 
     /// Handles (named defining points) of this shape.
     pub fn handles(&self) -> &'static [Handle] {
+        const CORNERS: [Handle; 4] = [
+            Handle::Corner0,
+            Handle::Corner1,
+            Handle::Corner2,
+            Handle::Corner3,
+        ];
+        const CENTERED: [Handle; 5] = [
+            Handle::Corner0,
+            Handle::Corner1,
+            Handle::Corner2,
+            Handle::Corner3,
+            Handle::Center,
+        ];
         match self {
             Shape::Point { .. } => &[Handle::Point],
             Shape::Line { .. } => &[Handle::Start, Handle::End],
-            Shape::Rectangle { .. } => &[
-                Handle::Corner0,
-                Handle::Corner1,
-                Handle::Corner2,
-                Handle::Corner3,
-            ],
+            Shape::MidLine { .. } => &[Handle::Center, Handle::Start, Handle::End],
+            Shape::Rectangle { centered: true, .. }
+            | Shape::InclinedRectangle { centered: true, .. } => &CENTERED,
+            Shape::Rectangle { .. } | Shape::InclinedRectangle { .. } => &CORNERS,
             Shape::Circle { .. } => &[Handle::Center],
-            Shape::Arc { .. } => &[Handle::Center, Handle::Start, Handle::End],
-            Shape::Polygon { .. } => &[Handle::Center, Handle::Start],
+            Shape::Arc { .. } | Shape::ArcSlot { .. } | Shape::Polygon { .. } => {
+                &[Handle::Center, Handle::Start, Handle::End]
+            }
             Shape::Slot { .. } => &[Handle::Start, Handle::End],
         }
+    }
+
+    /// `true` for the shapes made of one line (horizontal / vertical inference).
+    fn is_line(&self) -> bool {
+        matches!(self, Shape::Line { .. } | Shape::MidLine { .. })
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -139,11 +215,28 @@ impl Shape {
             Shape::Line { start, end } => {
                 finite(start) && finite(end) && pt(start).distance(pt(end)) > MIN_SIZE
             }
-            Shape::Rectangle { corner, opposite } => {
+            Shape::MidLine { middle, end } => {
+                finite(middle) && finite(end) && pt(middle).distance(pt(end)) > MIN_SIZE
+            }
+            Shape::Rectangle {
+                corner, opposite, ..
+            } => {
                 finite(corner)
                     && finite(opposite)
                     && (corner[0] - opposite[0]).abs() > MIN_SIZE
                     && (corner[1] - opposite[1]).abs() > MIN_SIZE
+            }
+            Shape::InclinedRectangle {
+                corner,
+                next,
+                height,
+                ..
+            } => {
+                finite(corner)
+                    && finite(next)
+                    && height.is_finite()
+                    && height.abs() > MIN_SIZE
+                    && pt(corner).distance(pt(next)) > MIN_SIZE
             }
             Shape::Circle { center, radius } => {
                 finite(center) && radius.is_finite() && *radius > MIN_SIZE
@@ -160,6 +253,7 @@ impl Shape {
                 center,
                 vertex,
                 sides,
+                ..
             } => {
                 finite(center)
                     && finite(vertex)
@@ -171,6 +265,23 @@ impl Shape {
                     && finite(end)
                     && radius.is_finite()
                     && *radius > MIN_SIZE
+                    && pt(start).distance(pt(end)) > MIN_SIZE
+            }
+            Shape::ArcSlot {
+                center,
+                start,
+                end,
+                radius,
+            } => {
+                let r = pt(center).distance(pt(start));
+                finite(center)
+                    && finite(start)
+                    && finite(end)
+                    && radius.is_finite()
+                    && *radius > MIN_SIZE
+                    // Arc intérieur non dégénéré, extrémités distinctes.
+                    && r - *radius > MIN_SIZE
+                    && pt(center).distance(pt(end)) > MIN_SIZE
                     && pt(start).distance(pt(end)) > MIN_SIZE
             }
         };
@@ -296,6 +407,20 @@ pub struct DrawParams {
     /// Handles put at the middle of existing lines (`Midpoint`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midpoint: Vec<OnCurve>,
+    /// Circle or arc only: existing points the new curve passes through
+    /// (`PointOnCircle`), e.g. the points clicked by a circle through two or three points
+    /// (revue doc 19, lot I1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<u32>,
+    /// Arc only: existing line or arc the new arc is tangent to at one of its ends (the
+    /// end is made coincident with the curve's end through `coincident`), e.g. the arc
+    /// tangent to the end of a line (revue doc 19, lot I1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangent: Option<OnCurve>,
+    /// Names given in the same step to existing dimensions of the sketch that the typed
+    /// values use (`d1/2`), see `sketch.name_dimension` (revue doc 19, lot I1, ADR-0024).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<crate::sketch_refs::DimensionName>,
     /// Line only: add a `Horizontal` constraint (inferred alignment).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub horizontal: bool,
@@ -340,7 +465,8 @@ impl DrawParams {
             .iter()
             .map(|c| c.handle)
             .chain(self.on_curve.iter().map(|c| c.handle))
-            .chain(self.midpoint.iter().map(|c| c.handle));
+            .chain(self.midpoint.iter().map(|c| c.handle))
+            .chain(self.tangent.iter().map(|c| c.handle));
         for h in handles {
             if !self.shape.handles().contains(&h) {
                 return Err(format!(
@@ -350,8 +476,16 @@ impl DrawParams {
                 ));
             }
         }
-        if (self.horizontal || self.vertical) && !matches!(self.shape, Shape::Line { .. }) {
+        if (self.horizontal || self.vertical) && !self.shape.is_line() {
             return Err("`horizontal` / `vertical` only apply to lines".into());
+        }
+        if !self.through.is_empty()
+            && !matches!(self.shape, Shape::Circle { .. } | Shape::Arc { .. })
+        {
+            return Err("`through` only applies to circles and arcs".into());
+        }
+        if self.tangent.is_some() && !matches!(self.shape, Shape::Arc { .. }) {
+            return Err("`tangent` only applies to arcs".into());
         }
         if self.horizontal && self.vertical {
             return Err("a line cannot be both horizontal and vertical".into());
@@ -360,11 +494,19 @@ impl DrawParams {
         for d in &self.dimensions {
             use DrawDimKind as K;
             let ok = match self.shape {
-                Shape::Line { .. } => matches!(d.kind, K::Length | K::Angle),
+                Shape::Line { .. } | Shape::MidLine { .. } => {
+                    matches!(d.kind, K::Length | K::Angle)
+                }
                 Shape::Rectangle { .. } => matches!(d.kind, K::Width | K::Height),
+                Shape::InclinedRectangle { .. } => {
+                    matches!(d.kind, K::Length | K::Angle | K::Height)
+                }
                 Shape::Circle { .. } => matches!(d.kind, K::Radius | K::Diameter),
                 Shape::Arc { .. } => matches!(d.kind, K::Radius | K::Diameter | K::Sweep),
-                Shape::Point { .. } | Shape::Polygon { .. } | Shape::Slot { .. } => false,
+                // Diamètre du cercle de construction : sur angles (inscrit) ou sur plats
+                // (circonscrit).
+                Shape::Polygon { .. } => matches!(d.kind, K::Diameter),
+                Shape::Point { .. } | Shape::Slot { .. } | Shape::ArcSlot { .. } => false,
             };
             if !ok {
                 return Err(format!(
@@ -517,8 +659,69 @@ fn add_line(
     Ok((l, s0, e0))
 }
 
+/// Adds a closed chain of lines through `corners` (coincident corners); returns the sides
+/// `(line, start, end)`, side `i` going from corner `i` to corner `i + 1`.
+fn add_loop(
+    sketch: &mut Sketch,
+    construction: bool,
+    corners: &[[f64; 2]],
+    constraints: &mut Vec<Constraint>,
+) -> Result<Vec<(LineId, PointId, PointId)>, OpError> {
+    let n = corners.len();
+    let mut sides = Vec::new();
+    for i in 0..n {
+        sides.push(add_line(
+            sketch,
+            construction,
+            corners[i],
+            corners[(i + 1) % n],
+        )?);
+    }
+    for i in 0..n {
+        let (_, _, end) = sides[i];
+        let (_, next_start, _) = sides[(i + 1) % n];
+        constraints.push(Constraint::Coincident {
+            a: end,
+            b: next_start,
+        });
+    }
+    Ok(sides)
+}
+
+/// Rectangle drawn from its centre: two construction diagonals and a centre point at the
+/// middle of the first one (the second one passes there by symmetry: no redundant
+/// constraint); returns the centre point.
+fn add_center(
+    sketch: &mut Sketch,
+    corners: &[[f64; 2]; 4],
+    sides: &[(LineId, PointId, PointId)],
+    constraints: &mut Vec<Constraint>,
+) -> Result<PointId, OpError> {
+    let c = pt(&corners[0]).midpoint(pt(&corners[2]));
+    let center = sketch.add_point(c);
+    for (a, b) in [(0usize, 2usize), (1, 3)] {
+        let (d, s, e) = add_line(sketch, true, corners[a], corners[b])?;
+        constraints.push(Constraint::Coincident {
+            a: s,
+            b: sides[a].1,
+        });
+        constraints.push(Constraint::Coincident {
+            a: e,
+            b: sides[b].1,
+        });
+        if a == 0 {
+            constraints.push(Constraint::Midpoint {
+                point: center,
+                line: d,
+            });
+        }
+    }
+    Ok(center)
+}
+
 /// Adds the shape and its inferred constraints to `sketch`.
 fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
+    use gustave_sketch::{ArcId, CircleId, CircularId};
     let construction = p.construction;
     let mut out = DrawResult::default();
     let handle = |out: &mut DrawResult, h: Handle, id: PointId| {
@@ -542,25 +745,34 @@ fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
                 constraints.push(Constraint::Vertical { line });
             }
         }
-        Shape::Rectangle { corner, opposite } => {
+        Shape::MidLine { middle, end } => {
+            let start = [2.0 * middle[0] - end[0], 2.0 * middle[1] - end[1]];
+            let (line, a, b) = add_line(sketch, construction, start, *end)?;
+            let m = sketch.add_point(pt(middle));
+            constraints.push(Constraint::Midpoint { point: m, line });
+            out.entities.push(line.0.0);
+            handle(&mut out, Handle::Center, m);
+            handle(&mut out, Handle::Start, a);
+            handle(&mut out, Handle::End, b);
+            if p.horizontal {
+                constraints.push(Constraint::Horizontal { line });
+            }
+            if p.vertical {
+                constraints.push(Constraint::Vertical { line });
+            }
+        }
+        Shape::Rectangle {
+            corner,
+            opposite,
+            centered,
+        } => {
             let c = [
                 *corner,
                 [opposite[0], corner[1]],
                 *opposite,
                 [corner[0], opposite[1]],
             ];
-            let mut sides = Vec::new();
-            for i in 0..4 {
-                sides.push(add_line(sketch, construction, c[i], c[(i + 1) % 4])?);
-            }
-            for i in 0..4 {
-                let (_, _, end) = sides[i];
-                let (_, next_start, _) = sides[(i + 1) % 4];
-                constraints.push(Constraint::Coincident {
-                    a: end,
-                    b: next_start,
-                });
-            }
+            let sides = add_loop(sketch, construction, &c, &mut constraints)?;
             for (i, side) in sides.iter().enumerate() {
                 constraints.push(if i % 2 == 0 {
                     Constraint::Horizontal { line: side.0 }
@@ -579,6 +791,51 @@ fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
             {
                 out.entities.push(sides[i].0.0.0);
                 handle(&mut out, h, sides[i].1);
+            }
+            if *centered {
+                let center = add_center(sketch, &c, &sides, &mut constraints)?;
+                handle(&mut out, Handle::Center, center);
+            }
+        }
+        Shape::InclinedRectangle {
+            corner,
+            next,
+            height,
+            centered,
+        } => {
+            let c = inclined_corners(*corner, *next, *height)
+                .ok_or_else(|| OpError::failed("degenerate rectangle"))?;
+            let sides = add_loop(sketch, construction, &c, &mut constraints)?;
+            // Côtés opposés parallèles et un angle droit : un rectangle, sans redondance.
+            constraints.extend([
+                Constraint::Parallel {
+                    a: sides[0].0,
+                    b: sides[2].0,
+                },
+                Constraint::Parallel {
+                    a: sides[1].0,
+                    b: sides[3].0,
+                },
+                Constraint::Perpendicular {
+                    a: sides[0].0,
+                    b: sides[1].0,
+                },
+            ]);
+            for (i, h) in [
+                Handle::Corner0,
+                Handle::Corner1,
+                Handle::Corner2,
+                Handle::Corner3,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                out.entities.push(sides[i].0.0.0);
+                handle(&mut out, h, sides[i].1);
+            }
+            if *centered {
+                let center = add_center(sketch, &c, &sides, &mut constraints)?;
+                handle(&mut out, Handle::Center, center);
             }
         }
         Shape::Circle { center, radius } => {
@@ -607,8 +864,8 @@ fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
             center,
             vertex,
             sides,
+            circumscribed,
         } => {
-            use gustave_sketch::{CircleId, CircularId};
             let (c, v) = (pt(center), pt(vertex));
             let r = c.distance(v);
             let a0 = (v.y - c.y).atan2(v.x - c.x);
@@ -649,11 +906,24 @@ fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
                 out.entities.push(l.0.0);
             }
             out.entities.push(circle.0.0);
+            if *circumscribed {
+                // Cercle intérieur concentrique (même centre), tangent à un côté : les
+                // autres le sont par régularité (aucune contrainte redondante). Sa cote
+                // est la cote sur plats.
+                let apothem = r * (std::f64::consts::PI / n as f64).cos();
+                let inner = sketch.add_circle(pc, apothem).map_err(sk)?;
+                sketch.set_construction(inner.0, true).map_err(sk)?;
+                constraints.push(Constraint::TangentLineCircle {
+                    line: lines[0].0,
+                    circle: CircularId::Circle(CircleId(inner.0)),
+                });
+                out.entities.push(inner.0.0);
+            }
             handle(&mut out, Handle::Center, pc);
             handle(&mut out, Handle::Start, lines[0].1);
+            handle(&mut out, Handle::End, lines[0].2);
         }
         Shape::Slot { start, end, radius } => {
-            use gustave_sketch::CircularId;
             let (c1, c2) = (pt(start), pt(end));
             let u = (c2 - c1)
                 .normalized()
@@ -708,6 +978,82 @@ fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
             handle(&mut out, Handle::Start, p1);
             handle(&mut out, Handle::End, p2);
         }
+        Shape::ArcSlot {
+            center,
+            start,
+            end,
+            radius,
+        } => {
+            let (o, s0, e0) = (pt(center), pt(start), pt(end));
+            let w = *radius;
+            let rs = o.distance(s0);
+            // Extrémité ramenée à la distance du départ (rayon de la ligne médiane).
+            let ue = (e0 - o)
+                .normalized()
+                .ok_or_else(|| OpError::failed("degenerate slot"))?;
+            let us = (s0 - o)
+                .normalized()
+                .ok_or_else(|| OpError::failed("degenerate slot"))?;
+            let e0 = o + ue * rs;
+            let po = sketch.add_point(o);
+            let (ps, pe) = (sketch.add_point(s0), sketch.add_point(e0));
+            let at = |u: gustave_math::Vec2, r: f64| o + u * r;
+            let (s_out, s_in) = (at(us, rs + w), at(us, rs - w));
+            let (e_out, e_in) = (at(ue, rs + w), at(ue, rs - w));
+            let mut arc = |c: PointId, a: Point2, b: Point2| -> Result<ArcId, OpError> {
+                let (pa, pb) = (sketch.add_point(a), sketch.add_point(b));
+                let id = sketch.add_arc(c, pa, pb).map_err(sk)?;
+                sketch.set_construction(id.0, construction).map_err(sk)?;
+                Ok(id)
+            };
+            // Arcs extérieur et intérieur concentriques (même point centre), embouts en
+            // sens trigonométrique autour des extrémités de la ligne médiane.
+            let outer = arc(po, s_out, e_out)?;
+            let cap_e = arc(pe, e_out, e_in)?;
+            let inner = arc(po, s_in, e_in)?;
+            let cap_s = arc(ps, s_in, s_out)?;
+            let ends = |sk: &Sketch, a: ArcId| sk.arc_points(a).map_err(sk_err);
+            let (_, o_s, o_e) = ends(sketch, outer)?;
+            let (_, ce_s, ce_e) = ends(sketch, cap_e)?;
+            let (_, i_s, i_e) = ends(sketch, inner)?;
+            let (_, cs_s, cs_e) = ends(sketch, cap_s)?;
+            let arc_id = CircularId::Arc;
+            constraints.extend([
+                Constraint::Coincident { a: o_e, b: ce_s },
+                Constraint::Coincident { a: ce_e, b: i_e },
+                Constraint::Coincident { a: i_s, b: cs_s },
+                Constraint::Coincident { a: cs_e, b: o_s },
+                Constraint::TangentCircles {
+                    a: arc_id(outer),
+                    b: arc_id(cap_e),
+                    internal: true,
+                },
+                Constraint::TangentCircles {
+                    a: arc_id(inner),
+                    b: arc_id(cap_e),
+                    internal: false,
+                },
+                // Quatre tangences et rien d'autre : les centres des embouts sont alors
+                // au milieu de la bande, à même distance du centre, et leurs rayons
+                // égaux. Un arc médian de construction ou une égalité de rayons
+                // seraient redondants (le solveur les signalait).
+                Constraint::TangentCircles {
+                    a: arc_id(inner),
+                    b: arc_id(cap_s),
+                    internal: false,
+                },
+                Constraint::TangentCircles {
+                    a: arc_id(outer),
+                    b: arc_id(cap_s),
+                    internal: true,
+                },
+            ]);
+            out.entities
+                .extend([outer.0.0, cap_e.0.0, inner.0.0, cap_s.0.0]);
+            handle(&mut out, Handle::Center, po);
+            handle(&mut out, Handle::Start, ps);
+            handle(&mut out, Handle::End, pe);
+        }
     }
     for c in &p.coincident {
         let a = out
@@ -730,6 +1076,27 @@ fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
             .ok_or_else(|| OpError::failed(format!("no `{}` handle", c.handle.name())))?;
         constraints.push(on_curve_constraint(sketch, point, c.curve, middle)?);
     }
+    // Cercle ou arc passant par des points existants (lot I1) ; arc tangent à une courbe.
+    let new_curve = || -> Result<CircularId, OpError> {
+        let e = out
+            .entities
+            .first()
+            .map(|id| EntityId(*id))
+            .ok_or_else(|| OpError::failed("nothing drawn"))?;
+        Ok(match p.shape {
+            Shape::Arc { .. } => CircularId::Arc(ArcId(e)),
+            _ => CircularId::Circle(CircleId(e)),
+        })
+    };
+    for point in &p.through {
+        constraints.push(Constraint::PointOnCircle {
+            point: PointId(EntityId(*point)),
+            circle: new_curve()?,
+        });
+    }
+    if let Some(t) = &p.tangent {
+        constraints.push(tangent_constraint(sketch, new_curve()?, t.curve)?);
+    }
     for c in constraints {
         out.constraints
             .push(sketch.add_constraint(c).map_err(sk)?.0);
@@ -741,6 +1108,40 @@ fn build(sketch: &mut Sketch, p: &DrawParams) -> Result<DrawResult, OpError> {
         out.dimensions.push(id.0);
     }
     Ok(out)
+}
+
+fn sk_err(e: gustave_sketch::SketchError) -> OpError {
+    sk(e)
+}
+
+/// Tangency of the new arc `arc` with the existing line or arc `curve` (lot I1): the
+/// joint is the shared end point, so the solver expresses it there.
+fn tangent_constraint(
+    sketch: &Sketch,
+    arc: gustave_sketch::CircularId,
+    curve: u32,
+) -> Result<Constraint, OpError> {
+    use gustave_sketch::{ArcId, CircularId, EntityKind};
+    let e = sketch
+        .entity(EntityId(curve))
+        .ok_or_else(|| OpError::failed(format!("no entity {curve}")))?;
+    Ok(match &e.kind {
+        EntityKind::Line { .. } => Constraint::TangentLineCircle {
+            line: LineId(EntityId(curve)),
+            circle: arc,
+        },
+        EntityKind::Arc { .. } => Constraint::TangentCircles {
+            a: arc,
+            b: CircularId::Arc(ArcId(EntityId(curve))),
+            internal: false,
+        },
+        _ => {
+            return Err(OpError::failed(format!(
+                "entity {curve} ({}) is neither a line nor an arc: no tangent arc",
+                e.kind_name()
+            )));
+        }
+    })
 }
 
 /// `PointOnLine` / `PointOnCircle` (or `Midpoint` of a line when `middle`) tying `point`
@@ -798,14 +1199,31 @@ fn dimension_constraint(
             .ok_or_else(|| OpError::failed("nothing drawn"))
     };
     let circular = || -> Result<CircularId, OpError> {
-        let e = first()?;
         Ok(match p.shape {
-            Shape::Arc { .. } => CircularId::Arc(ArcId(e)),
-            _ => CircularId::Circle(CircleId(e)),
+            Shape::Arc { .. } => CircularId::Arc(ArcId(first()?)),
+            // Polygone : le dernier cercle de construction (extérieur s'il est inscrit,
+            // intérieur s'il est circonscrit).
+            Shape::Polygon { .. } => CircularId::Circle(CircleId(
+                out.entities
+                    .last()
+                    .map(|id| EntityId(*id))
+                    .ok_or_else(|| OpError::failed("nothing drawn"))?,
+            )),
+            _ => CircularId::Circle(CircleId(first()?)),
         })
     };
     // Valeur provisoire : la mesure (la cote pilotante impose ensuite la sienne).
     let c = match (kind, &p.shape) {
+        (K::Length, Shape::InclinedRectangle { .. }) => Constraint::Distance {
+            a: h(Handle::Corner0)?,
+            b: h(Handle::Corner1)?,
+            value: 0.0,
+        },
+        (K::Height, Shape::InclinedRectangle { .. }) => Constraint::Distance {
+            a: h(Handle::Corner1)?,
+            b: h(Handle::Corner2)?,
+            value: 0.0,
+        },
         (K::Length, _) => Constraint::Distance {
             a: h(Handle::Start)?,
             b: h(Handle::End)?,
@@ -815,7 +1233,12 @@ fn dimension_constraint(
             line: LineId(first()?),
             value: 0.0,
         },
-        (K::Width, Shape::Rectangle { corner, opposite }) => {
+        (
+            K::Width,
+            Shape::Rectangle {
+                corner, opposite, ..
+            },
+        ) => {
             let (a, b) = (h(Handle::Corner0)?, h(Handle::Corner1)?);
             let (a, b) = if opposite[0] >= corner[0] {
                 (a, b)
@@ -824,7 +1247,12 @@ fn dimension_constraint(
             };
             Constraint::HorizontalDistance { a, b, value: 0.0 }
         }
-        (K::Height, Shape::Rectangle { corner, opposite }) => {
+        (
+            K::Height,
+            Shape::Rectangle {
+                corner, opposite, ..
+            },
+        ) => {
             let (a, b) = (h(Handle::Corner1)?, h(Handle::Corner2)?);
             let (a, b) = if opposite[1] >= corner[1] {
                 (a, b)
@@ -1022,11 +1450,20 @@ fn draw(s: &mut Session, p: DrawParams) -> Result<DrawResult, OpError> {
         })
         .collect();
     let mut object = object;
+    // Noms des cotes utilisées par les valeurs tapées (lot I1) : même étape d'annulation.
+    crate::sketch_refs::check_names(&s.doc, &object, &before, &p.names)?;
+    let mut props = props;
+    props.extend(p.names.iter().map(|n| {
+        (
+            crate::sketch_refs::name_key(n.constraint),
+            Value::Text(n.name.clone()),
+        )
+    }));
     for (k, v) in &props {
         object.props.insert(k.clone(), v.clone());
     }
     let mut trial = sketch.clone();
-    let solved = solve_checked(&mut trial, &object, |v| eval_in(&s.doc, v));
+    let solved = solve_checked(&mut trial, &object, |v, l| eval_in(&s.doc, v, l));
     if let Err(m) = &solved {
         if !was_error {
             return Err(crate::sketch::would_break(
@@ -1237,7 +1674,13 @@ pub fn register_draw_ops(r: &mut Registry) {
          transaction: `coincident` ties handles of the new entity (`start`, `end`, `center`, \
          `point`, `corner0`…`corner3`) to existing points, `horizontal`/`vertical` constrain a \
          line. A rectangle gets coincident corners and horizontal/vertical sides, without \
-         dimensions. Coordinates are numbers in mm. Fails if the new constraints would make \
+         dimensions. Construction modes (review doc 19, lot I1): `mid_line` (line from its \
+         middle), `rectangle` with `centered` (diagonals and centre point), \
+         `inclined_rectangle` (three points, optionally `centered`), `polygon` with \
+         `circumscribed` (dimensioned across flats), `arc_slot`; `through` puts existing \
+         points on a new circle or arc, `tangent` makes a new arc tangent to an existing \
+         line or arc at one of its ends. Coordinates are numbers in mm. Fails if the new \
+         constraints would make \
          the sketch unsolvable. Returns the created entity, handle point and constraint ids, \
          and everything created in `created`. \
          This is what the mouse tools of the 2D viewport run (preview with a dry run).",
@@ -1303,6 +1746,10 @@ pub fn register_draw_ops(r: &mut Registry) {
         drag_entity,
     ));
 }
+
+#[cfg(test)]
+#[path = "sketch_draw_lot_i1_tests.rs"]
+mod lot_i1_tests;
 
 #[cfg(test)]
 mod tests {

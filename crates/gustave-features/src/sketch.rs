@@ -56,13 +56,18 @@ fn status_text(r: &SolveReport) -> String {
     }
 }
 
-/// Applies the `dim_<n>` properties (evaluated through `eval`) to the sketch.
+/// Evaluator of the value of a dimension: the property value and the named dimensions of
+/// the sketch already evaluated (resolved before the document's names, ADR-0024).
+pub(crate) type Local<'a> = &'a dyn Fn(&str) -> Option<Quantity>;
+
+/// Applies the `dim_<n>` properties (evaluated through `eval`) to the sketch, the named
+/// dimensions before the dimensions that use them (revue doc 19, lot I1, ADR-0024).
 pub(crate) fn apply_dimensions(
     sketch: &mut Sketch,
     o: &Object,
-    mut eval: impl FnMut(&Value) -> Result<Value, String>,
+    mut eval: impl FnMut(&Value, Local<'_>) -> Result<Value, String>,
 ) -> Result<Vec<(String, Value)>, Fault> {
-    let mut out = Vec::new();
+    let mut items: Vec<(u32, &String, &Value)> = Vec::new();
     for (k, v) in &o.props {
         let Some(n) = k.strip_prefix("dim_") else {
             continue;
@@ -71,15 +76,48 @@ pub(crate) fn apply_dimensions(
             n.parse()
                 .map_err(|_| format!("invalid dimension key `{k}`"))?,
         );
-        let c = sketch
-            .constraint(id)
-            .ok_or_else(|| format!("{k}: no constraint {n}"))?;
+        if sketch.constraint(id).is_none() {
+            return Err(format!("{k}: no constraint {n}").into());
+        }
         if sketch.is_driven(id) {
             // Cote de référence : sa valeur suit la géométrie (sortie `dim_<n>` mesurée).
             continue;
         }
-        let expected = constraint_dimension(c).ok_or_else(|| format!("{k}: not a dimension"))?;
-        let value = eval(v).map_err(|e| format!("{k}: {e}"))?;
+        items.push((id.0, k, v));
+    }
+    let ids: Vec<u32> = items.iter().map(|(n, _, _)| *n).collect();
+    let order = crate::sketch_refs::evaluation_order(o, sketch, &ids)?;
+    // Sources nommées sans propriété `dim_` (valeur portée par la contrainte).
+    let mut values: std::collections::BTreeMap<u32, Quantity> = std::collections::BTreeMap::new();
+    for (_, c) in crate::sketch_refs::dimension_names(o) {
+        let id = ConstraintId(c);
+        if ids.contains(&c) || sketch.is_driven(id) {
+            continue;
+        }
+        let known = sketch
+            .constraint(id)
+            .and_then(|k| Some((k.value()?, constraint_dimension(k)?)));
+        if let Some((v, dim)) = known {
+            values.insert(c, Quantity::from_base(v, dim));
+        }
+    }
+    let mut out = Vec::new();
+    for n in order {
+        let Some((_, k, v)) = items.iter().find(|(m, _, _)| *m == n) else {
+            continue;
+        };
+        let id = ConstraintId(n);
+        let (expected, is_angle) = {
+            let c = sketch
+                .constraint(id)
+                .ok_or_else(|| format!("{k}: no constraint {n}"))?;
+            (
+                constraint_dimension(c).ok_or_else(|| format!("{k}: not a dimension"))?,
+                matches!(c, Constraint::Angle { .. }),
+            )
+        };
+        let local = crate::sketch_refs::locals(o, &values);
+        let value = eval(v, &|p: &str| local.get(p).copied()).map_err(|e| format!("{k}: {e}"))?;
         let q = value
             .as_quantity()
             .ok_or_else(|| format!("{k}: not a quantity"))?;
@@ -101,7 +139,7 @@ pub(crate) fn apply_dimensions(
         };
         // Angle entre deux droites : 0 < a < 180° (R-011). 0° et 180° sont des
         // parallélismes ; au-delà, la même forme aurait deux valeurs.
-        if matches!(c, Constraint::Angle { .. }) && !(base > 0.0 && base < std::f64::consts::PI) {
+        if is_angle && !(base > 0.0 && base < std::f64::consts::PI) {
             return Err(Fault::new(
                 codes::SKETCH_ANGLE_RANGE,
                 format!(
@@ -116,10 +154,9 @@ pub(crate) fn apply_dimensions(
         sketch
             .set_dimension(id, base)
             .map_err(|e| Fault::new(e.code(), format!("{k}: {e}")).with("key", k.as_str()))?;
-        out.push((
-            k.clone(),
-            Value::Quantity(Quantity::from_base(base, expected)),
-        ));
+        let q = Quantity::from_base(base, expected);
+        values.insert(n, q);
+        out.push(((*k).clone(), Value::Quantity(q)));
     }
     Ok(out)
 }
@@ -148,7 +185,9 @@ impl SketchFeature {
         object: &Object,
         mut sketch: Sketch,
     ) -> Result<Outputs, Fault> {
-        let (report, dims) = solve_checked(&mut sketch, object, |v| ctx.eval_value(v))?;
+        let (report, dims) = solve_checked(&mut sketch, object, |v, local| {
+            ctx.eval_value_with(v, local)
+        })?;
         let mut out = Outputs::new();
         out.insert("status".into(), Value::Text(status_text(&report)));
         out.insert(
@@ -201,7 +240,7 @@ impl SketchFeature {
 pub(crate) fn solve_checked(
     sketch: &mut Sketch,
     object: &Object,
-    eval: impl FnMut(&Value) -> Result<Value, String>,
+    eval: impl FnMut(&Value, Local<'_>) -> Result<Value, String>,
 ) -> Result<(SolveReport, Vec<(String, Value)>), Fault> {
     let base = sketch.clone();
     let dims = apply_dimensions(sketch, object, eval)?;
@@ -329,9 +368,13 @@ pub(crate) fn over_constrained_fault(
 
 /// Evaluates a property outside of a recompute pass (expressions against the last
 /// recompute of `doc`).
-pub(crate) fn eval_in(doc: &gustave_document::Document, v: &Value) -> Result<Value, String> {
+pub(crate) fn eval_in(
+    doc: &gustave_document::Document,
+    v: &Value,
+    local: Local<'_>,
+) -> Result<Value, String> {
     match v {
-        Value::Expr(src) => EvalContext::evaluate_in(doc, src).map(Value::Quantity),
+        Value::Expr(src) => EvalContext::evaluate_in_with(doc, src, local).map(Value::Quantity),
         other => Ok(other.clone()),
     }
 }
@@ -396,7 +439,7 @@ pub(crate) fn store(
     if let Some(o) = t.doc().get(id) {
         let snapshot = o.clone();
         let doc = t.doc();
-        let _ = apply_dimensions(&mut sketch, &snapshot, |v| eval_in(doc, v));
+        let _ = apply_dimensions(&mut sketch, &snapshot, |v, l| eval_in(doc, v, l));
     }
     let _ = sketch.solve();
     let json = serde_json::to_value(&sketch).unwrap_or(serde_json::Value::Null);
@@ -458,7 +501,7 @@ pub(crate) fn check_solvable(
             }
         }
     }
-    solve_checked(&mut sketch, &object, |v| eval_in(&s.doc, v))
+    solve_checked(&mut sketch, &object, |v, l| eval_in(&s.doc, v, l))
         .map(|_| ())
         .map_err(|m| would_break(format!("the sketch would not solve: {m}"), m))
 }

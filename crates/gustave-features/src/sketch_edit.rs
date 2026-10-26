@@ -401,7 +401,7 @@ fn check_driving(
         .cloned()
         .ok_or_else(|| OpError::failed("sketch vanished"))?;
     let mut before = sketch.clone();
-    let r0 = solve_checked(&mut before, &object, |v| eval_in(&s.doc, v))
+    let r0 = solve_checked(&mut before, &object, |v, l| eval_in(&s.doc, v, l))
         .map(|(r, _)| dependencies(&r))
         .unwrap_or(0);
     let mut trial = sketch.clone();
@@ -414,7 +414,7 @@ fn check_driving(
     };
     let mut obj = object.clone();
     obj.props.insert(format!("dim_{}", cid.0), value.clone());
-    match solve_checked(&mut trial, &obj, |v| eval_in(&s.doc, v)) {
+    match solve_checked(&mut trial, &obj, |v, l| eval_in(&s.doc, v, l)) {
         Err(f) if f.is(codes::SKETCH_OVER_CONSTRAINED) => {
             let detail = f.message.clone();
             Err(over_constrained(&detail, Some(f)))
@@ -550,6 +550,10 @@ pub struct DeleteResult {
     pub entities: Vec<u32>,
     /// Deleted constraints (explicitly or because their entities went away).
     pub constraints: Vec<u32>,
+    /// Names of deleted dimensions that other dimensions used: their name was replaced
+    /// by the value it had (revue doc 19, lot I1, ADR-0024).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked: Vec<String>,
 }
 
 /// Constraint kinds applied to a selection by `sketch.constrain`.
@@ -839,6 +843,9 @@ fn delete(s: &mut Session, p: DeleteParams) -> Result<DeleteResult, OpError> {
         }
     }
     let label = "Delete";
+    // Cotes nommées supprimées : leurs utilisatrices gardent la valeur (lot I1).
+    let object = s.doc.resolve(&p.sketch)?.clone();
+    let outputs = s.doc.outputs(object.id).cloned();
     edit(s, &p.sketch, label, |sk_, props| {
         let mut removed: BTreeSet<u32> = BTreeSet::new();
         for c in &p.constraints {
@@ -859,9 +866,13 @@ fn delete(s: &mut Session, p: DeleteParams) -> Result<DeleteResult, OpError> {
             props.push((format!("dim_{c}"), None));
             props.push((format!("dimpos_{c}"), None));
         }
+        let (unlink, unlinked) =
+            crate::sketch_refs::unlink_removed(&object, outputs.as_ref(), &sketch, &removed);
+        props.extend(unlink);
         Ok(DeleteResult {
             entities: set.iter().copied().collect(),
             constraints: removed.into_iter().collect(),
+            unlinked,
         })
     })
     .map(|(r, _)| r)
@@ -884,6 +895,26 @@ fn set_driven(s: &mut Session, p: SetDrivenParams) -> Result<serde_json::Value, 
                 "sketch.set_driven",
                 "a driven dimension takes no value (it is measured)",
             ));
+        }
+        // Une cote nommée utilisée par d'autres ne devient pas une cote mesurée (lot I1).
+        if let Some(o) = s.doc.by_name(&p.sketch) {
+            if let Some(name) = crate::sketch_refs::dimension_name(o, p.constraint) {
+                let users = crate::sketch_refs::users_of(o, &name);
+                if !users.is_empty() {
+                    return Err(OpError::Failed(
+                        gustave_document::Fault::new(
+                            gustave_document::codes::SKETCH_DIMENSION_DRIVEN_SOURCE,
+                            format!(
+                                "`{name}` is used by {}: it cannot become a reference \
+                                 (driven) dimension",
+                                users.join(", ")
+                            ),
+                        )
+                        .with("key", users[0].as_str())
+                        .with("name", name.as_str()),
+                    ));
+                }
+            }
         }
         edit(s, &p.sketch, "Driven dimension", |sk_, props| {
             sk_.set_driven(cid, true).map_err(sk)?;

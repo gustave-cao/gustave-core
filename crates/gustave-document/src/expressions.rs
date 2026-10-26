@@ -262,6 +262,14 @@ pub fn explain_state(doc: &Document, id: ObjectId) -> Option<ExprProblem> {
                     ),
                 ));
             }
+            // Cotes d'esquisse nommées (lot I1, ADR-0024) : un nom de cote n'est pas un nom
+            // du document, la relecture des expressions le dirait inconnu à tort.
+            if f.is(codes::SKETCH_DIMENSION_CYCLE) {
+                return Some(ExprProblem::new(ProblemKind::Cycle, f.message));
+            }
+            if f.is(codes::SKETCH_DIMENSION_DRIVEN_SOURCE) {
+                return Some(ExprProblem::new(ProblemKind::Other, f.message));
+            }
             // Expressions de l'objet, dans l'ordre des propriétés : la première qui échoue.
             for (k, v) in &o.props {
                 if let Value::Expr(src) = v {

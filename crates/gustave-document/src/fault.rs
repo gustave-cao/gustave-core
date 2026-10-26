@@ -127,6 +127,15 @@ pub mod codes {
     /// « Extend » finds no curve in the prolongation of the line (review doc 19,
     /// R-1127). Params: `entity`.
     pub const SKETCH_NOTHING_TO_EXTEND: &str = "sketch.nothing_to_extend";
+    /// Dimensions of a sketch defined in terms of each other through their names (review
+    /// doc 19, lot I1, ADR-0024). Params: `names` (the dimension names in the cycle).
+    pub const SKETCH_DIMENSION_CYCLE: &str = "sketch.dimension_cycle";
+    /// A dimension refers to a reference (driven) dimension of its sketch: a measured
+    /// value cannot drive (ADR-0024). Params: `key`, `name`.
+    pub const SKETCH_DIMENSION_DRIVEN_SOURCE: &str = "sketch.dimension_driven_source";
+    /// A dimension name already used in the sketch or by a document object, or not a
+    /// valid name (ADR-0024). Params: `name`, `reason` (`taken`, `object`, `invalid`).
+    pub const SKETCH_DIMENSION_NAME_TAKEN: &str = "sketch.dimension_name_taken";
 }
 
 /// A structured error: stable [`code`](Fault::code), named [`params`](Fault::params)
