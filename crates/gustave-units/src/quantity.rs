@@ -234,17 +234,19 @@ impl FromStr for Quantity {
 ///
 /// Conception : règle unique de la suite (revue doc 19, R-301) — une virgule placée entre
 /// deux chiffres est décimale. Une seule virgule est admise, jamais avec un point
-/// (`1,234.5` est refusé : pas de séparateur de milliers).
+/// (`1,234.5` est refusé : pas de séparateur de milliers). En tête de nombre, comme le
+/// point (`.5`), la virgule est aussi décimale : `,5` vaut 0,5 (lot J, J1, R-1905).
 pub fn parse_number(s: &str) -> Option<f64> {
     let t = s.trim();
     let b = t.as_bytes();
     let v: f64 = match t.find(',') {
         None => t.parse().ok()?,
         Some(i) => {
+            // Après un chiffre, ou en tête (signe éventuel) : `12,5`, `,5`, `-,5`.
+            let lead = matches!(&t[..i], "" | "+" | "-");
             let ok = t.matches(',').count() == 1
                 && !t.contains('.')
-                && i > 0
-                && b[i - 1].is_ascii_digit()
+                && (lead || b[i - 1].is_ascii_digit())
                 && b.get(i + 1).is_some_and(u8::is_ascii_digit);
             if !ok {
                 return None;
@@ -266,7 +268,7 @@ pub(crate) fn number_prefix_len(s: &str) -> usize {
     while i < b.len()
         && (b[i].is_ascii_digit()
             || b[i] == b'.'
-            || (b[i] == b',' && i > start_digits && b.get(i + 1).is_some_and(u8::is_ascii_digit)))
+            || (b[i] == b',' && b.get(i + 1).is_some_and(u8::is_ascii_digit)))
     {
         i += 1;
     }
@@ -314,7 +316,12 @@ mod tests {
         assert_eq!(parse_number("25,4"), Some(25.4));
         assert_eq!(parse_number(" -1,5e3 "), Some(-1500.0));
         assert_eq!(parse_number("12.5"), Some(12.5));
-        for bad in ["1,2,3", "1,234.5", ",5", "5,", "abc", "inf", "NaN"] {
+        // Lot J, J1 (R-1905) : virgule décimale en tête, comme le point.
+        assert_eq!(parse_number(",5"), Some(0.5));
+        assert_eq!(parse_number("-,5"), Some(-0.5));
+        let q: Quantity = ",5 mm".parse().expect(",5 mm");
+        assert!((q.value_in("mm").expect("mm") - 0.5).abs() < 1e-12);
+        for bad in ["1,2,3", "1,234.5", ",", ",,5", "5,", "abc", "inf", "NaN"] {
             assert_eq!(parse_number(bad), None, "{bad}");
         }
         assert!("12 parsecs".parse::<Quantity>().is_err());

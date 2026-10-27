@@ -504,8 +504,9 @@ impl DrawParams {
                 Shape::Circle { .. } => matches!(d.kind, K::Radius | K::Diameter),
                 Shape::Arc { .. } => matches!(d.kind, K::Radius | K::Diameter | K::Sweep),
                 // Diamètre du cercle de construction : sur angles (inscrit) ou sur plats
-                // (circonscrit).
-                Shape::Polygon { .. } => matches!(d.kind, K::Diameter),
+                // (circonscrit) ; longueur du premier côté (mode « par un côté », lot J, J1,
+                // R-1907).
+                Shape::Polygon { .. } => matches!(d.kind, K::Diameter | K::Length),
                 Shape::Point { .. } | Shape::Slot { .. } | Shape::ArcSlot { .. } => false,
             };
             if !ok {

@@ -107,7 +107,11 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
         }
         let next_byte = bytes.get(i + 1).copied();
         let next_is_digit = next_byte.is_some_and(|b| b.is_ascii_digit());
-        if c.is_ascii_digit() || (c == '.' && next_is_digit) {
+        // Virgule décimale en tête (`,5`, lot J, J1, R-1905) : seulement là où une valeur
+        // est attendue (début, après un opérateur ou une parenthèse ouvrante) ; ailleurs,
+        // elle sépare des arguments (`max(a,5)`).
+        let lead_comma = c == ',' && next_is_digit && expects_value(tokens.last());
+        if c.is_ascii_digit() || (c == '.' && next_is_digit) || lead_comma {
             i = scan_number(bytes, i);
             let text = &src[start..i];
             let span = Span::new(start, i);
@@ -188,13 +192,31 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
     Ok(tokens)
 }
 
+/// `true` when a value (operand) is expected after `last`: at the start, after an
+/// operator, an opening parenthesis or an argument separator.
+fn expects_value(last: Option<&Token>) -> bool {
+    !matches!(
+        last.map(|t| &t.kind),
+        Some(
+            TokenKind::Number(_)
+                | TokenKind::Ident(_)
+                | TokenKind::RParen
+                | TokenKind::Degree
+                | TokenKind::Percent
+                | TokenKind::Sup2
+                | TokenKind::Sup3
+        )
+    )
+}
+
 /// Scans `digits [('.'|',') digits] [('e'|'E') ['+'|'-'] digits]` (or `'.' digits ...`).
 ///
 /// A comma directly between two digits of a number is a decimal comma (`12,5`); a comma
 /// anywhere else separates function arguments.
 fn scan_number(b: &[u8], mut i: usize) -> usize {
     let digit = |j: usize| b.get(j).is_some_and(|c| c.is_ascii_digit());
-    let had_int = digit(i);
+    // Virgule en tête : décimale (l'appelant l'a vérifié).
+    let had_int = digit(i) || b.get(i) == Some(&b',');
     while digit(i) {
         i += 1;
     }
@@ -262,6 +284,26 @@ mod tests {
     #[test]
     fn decimal_comma() {
         assert_eq!(kinds("12,5"), vec![TokenKind::Number(12.5), TokenKind::Eof]);
+        // Lot J, J1 (R-1905) : en tête de valeur, comme le point.
+        assert_eq!(kinds(",5"), vec![TokenKind::Number(0.5), TokenKind::Eof]);
+        assert_eq!(
+            kinds("2*,5"),
+            vec![
+                TokenKind::Number(2.0),
+                TokenKind::Star,
+                TokenKind::Number(0.5),
+                TokenKind::Eof
+            ]
+        );
+        assert_eq!(
+            kinds("a,5"),
+            vec![
+                TokenKind::Ident("a".into()),
+                TokenKind::Comma,
+                TokenKind::Number(5.0),
+                TokenKind::Eof
+            ]
+        );
         assert_eq!(
             kinds("1,5e3"),
             vec![TokenKind::Number(1500.0), TokenKind::Eof]
