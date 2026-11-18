@@ -413,3 +413,58 @@ fn cancelled_previews_apply_nothing_and_are_not_audited_for_the_gui() {
         assert_eq!(res.created.len(), 1);
     }
 }
+
+#[test]
+fn try_register_refuses_a_taken_id() {
+    let mut r = default_registry();
+    let impostor = gustave_api::TypedOp::new(
+        "core.object.create",
+        "Impostor",
+        "Would replace a core operation.",
+        Risk::Read,
+        vec![],
+        |_s, _p: serde_json::Value| Ok(json!({})),
+    );
+    let e = r.try_register(impostor).expect_err("taken");
+    assert!(e.is(gustave_document::codes::PLUGIN_ID_CONFLICT), "{e}");
+    assert_eq!(
+        r.spec("core.object.create").map(|s| s.title.as_str()),
+        Some("Create an object")
+    );
+    let fresh = gustave_api::TypedOp::new(
+        "ext.acme.demo.hello",
+        "Hello",
+        "A new id.",
+        Risk::Read,
+        vec![],
+        |_s, _p: serde_json::Value| Ok(json!({})),
+    );
+    r.try_register(fresh).expect("free id");
+    assert!(r.spec("ext.acme.demo.hello").is_some());
+}
+
+#[test]
+fn read_callbacks_run_read_operations_only() {
+    let r = default_registry();
+    let mut s = session("cli");
+    run(
+        &r,
+        &mut s,
+        "core.parameter.set",
+        json!({"name": "a", "value": "1 mm"}),
+    );
+    let list = r
+        .run_read(&mut s, "core.object.list", json!({}))
+        .expect("read");
+    assert_eq!(list.as_array().map(Vec::len), Some(1));
+    let e = r
+        .run_read(
+            &mut s,
+            "core.parameter.set",
+            json!({"name": "b", "value": "1 mm"}),
+        )
+        .expect_err("write refused");
+    assert!(matches!(e, OpError::PermissionDenied { .. }), "{e}");
+    assert_eq!(s.doc.len(), 1);
+    assert!(s.audit.len() == 1, "reads are not audited separately");
+}

@@ -1,0 +1,30 @@
+# Plugin de test du superviseur et des opérations mandataires (protocole brut, sans SDK).
+[plugin]
+id = "fix.basic"
+version = "0.1.0"
+api = "gustave-rpc@0"
+tier = "process"
+entry = ["python", "main.py"]
+name = { fr = "Plugin de test", en = "Test plugin" }
+license = "Apache-2.0"
+
+[provides]
+operations = [
+    "ext.fix.basic.echo",
+    "ext.fix.basic.make",
+    "ext.fix.basic.delete",
+    "ext.fix.basic.failing_step",
+    "ext.fix.basic.crash",
+    "ext.fix.basic.hang",
+    "ext.fix.basic.bad",
+    "ext.fix.basic.fail",
+    "ext.fix.basic.noise",
+    "ext.fix.basic.sneaky_write",
+]
+
+[permissions]
+document = "write"
+
+[runtime]
+timeout_ms = 1500
+max_failures = 5

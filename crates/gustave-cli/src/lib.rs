@@ -20,6 +20,9 @@ struct Cli {
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
+    /// Do not load the installed plugins (also `GUSTAVE_NO_PLUGINS=1`).
+    #[arg(long, global = true)]
+    no_plugins: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -140,6 +143,33 @@ enum Command {
         #[command(subcommand)]
         cmd: McpCmd,
     },
+    /// Manage plugins (folders listed by `GUSTAVE_PLUGIN_PATH`, or the user's plugin
+    /// folder).
+    Plugin {
+        #[command(subcommand)]
+        cmd: PluginCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginCmd {
+    /// List the installed plugins: state and operations (each plugin is started).
+    List,
+    /// Install a plugin folder (copied into the first plugin folder).
+    Install {
+        /// Folder with a `plugin.toml`.
+        dir: PathBuf,
+        /// Replace an installed plugin with the same id.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Remove an installed plugin.
+    Remove {
+        /// Plugin id, e.g. `acme.bom`.
+        id: String,
+    },
+    /// Show the plugin folders, in priority order.
+    Dirs,
 }
 
 #[derive(Subcommand)]
@@ -280,8 +310,111 @@ pub fn main_with_version(tk: Toolkit, version: &'static str) -> ExitCode {
     }
 }
 
-fn run(cli: Cli, tk: Toolkit) -> Result<ExitCode> {
+/// Loads the installed plugins into the toolkit's registry (ADR-0031): their operations
+/// become ordinary operations of `ops`, `run` and the MCP server. A plugin that fails is
+/// reported on the error output and skipped.
+fn load_plugins(tk: &mut Toolkit, for_ai: bool) {
+    let opts = gustave_plugin::LoadOptions {
+        for_ai,
+        ..gustave_plugin::LoadOptions::for_app(tk.name)
+    };
+    let report = gustave_plugin::load_into(&mut tk.registry, &opts);
+    for (s, f) in report.failures() {
+        eprintln!(
+            "warning: plugin {} not loaded [{}]: {}",
+            s.id.clone().unwrap_or_else(|| s.dir.display().to_string()),
+            f.code,
+            f.message
+        );
+    }
+}
+
+fn run_plugin_cmd(cmd: PluginCmd, json: bool, tk: &Toolkit) -> Result<ExitCode> {
+    let dirs = gustave_plugin::plugin_dirs();
+    match cmd {
+        PluginCmd::Dirs => {
+            if json {
+                print_json(&dirs)?;
+            } else {
+                for d in &dirs {
+                    println!("{}", d.display());
+                }
+            }
+        }
+        PluginCmd::Install { dir, replace } => {
+            let root = dirs
+                .first()
+                .context("no plugin folder: set GUSTAVE_PLUGIN_PATH")?;
+            let (m, dest) = gustave_plugin::install(&dir, root, replace)
+                .map_err(|f| anyhow::anyhow!("[{}] {}", f.code, f.message))?;
+            if json {
+                print_json(&serde_json::json!({
+                    "id": m.plugin.id, "version": m.plugin.version, "dir": dest,
+                }))?;
+            } else {
+                println!(
+                    "installed {} {} in {}",
+                    m.plugin.id,
+                    m.plugin.version,
+                    dest.display()
+                );
+            }
+        }
+        PluginCmd::Remove { id } => {
+            let dir = gustave_plugin::remove(&id, &dirs)
+                .map_err(|f| anyhow::anyhow!("[{}] {}", f.code, f.message))?;
+            if !json {
+                println!("removed {id} from {}", dir.display());
+            }
+        }
+        PluginCmd::List => {
+            // Chaque plugin est lancé dans un registre de base (celui de l'application) :
+            // l'état affiché est celui qu'aurait `ops list`.
+            let mut registry = tk.registry.clone();
+            let report = gustave_plugin::load_into(
+                &mut registry,
+                &gustave_plugin::LoadOptions::for_app(tk.name),
+            );
+            if json {
+                print_json(&report)?;
+            } else {
+                for l in &report.loaded {
+                    println!("{} {}  ok  {}", l.id, l.version, l.dir.display());
+                    for op in &l.operations {
+                        println!("    {op}");
+                    }
+                }
+                for s in &report.skipped {
+                    let id = s.id.clone().unwrap_or_else(|| "?".into());
+                    match &s.fault {
+                        Some(f) => println!(
+                            "{id}  error [{}]  {}\n    {}",
+                            f.code,
+                            s.dir.display(),
+                            f.message
+                        ),
+                        None => println!("{id}  not for {}  {}", tk.name, s.dir.display()),
+                    }
+                }
+            }
+            if report.failures().next().is_some() {
+                return Ok(ExitCode::from(1));
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run(cli: Cli, mut tk: Toolkit) -> Result<ExitCode> {
+    let wants_plugins = !cli.no_plugins && gustave_plugin::plugins_enabled();
+    match &cli.command {
+        Command::Ops { .. } | Command::Run { .. } if wants_plugins => load_plugins(&mut tk, false),
+        // Les plugins `ai = false` ne sont pas proposés aux modèles (doc 20 §4.9).
+        Command::Mcp { .. } if wants_plugins => load_plugins(&mut tk, true),
+        _ => {}
+    }
     match cli.command {
+        Command::Plugin { cmd } => return run_plugin_cmd(cmd, cli.json, &tk),
         Command::Ops { cmd: OpsCmd::List } => {
             if cli.json {
                 print_json(&tk.registry.specs())?;

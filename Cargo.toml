@@ -22,6 +22,7 @@ gustave-storage = { path = "crates/gustave-storage", version = "0.1" }
 gustave-vcs = { path = "crates/gustave-vcs", version = "0.1" }
 gustave-api = { path = "crates/gustave-api", version = "0.1" }
 gustave-mcp = { path = "crates/gustave-mcp", version = "0.1" }
+gustave-plugin = { path = "crates/gustave-plugin", version = "0.1" }
 gustave-testkit = { path = "crates/gustave-testkit", version = "0.1" }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

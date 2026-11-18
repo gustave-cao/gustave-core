@@ -106,6 +106,11 @@ pub struct Session {
     /// before every call; `None`: unconfined (the user's own CLI or GUI). See
     /// [`crate::ProjectScope`] (ADR-0016).
     pub scope: Option<std::sync::Arc<crate::ProjectScope>>,
+    /// `true` while the registry runs a call the user explicitly confirmed
+    /// ([`crate::ExecOptions::confirmed`]); reset after the call. Operations that run
+    /// steps decided at run time (plugin batches, ADR-0031) use it: the confirmation
+    /// covers those steps.
+    pub confirmed: bool,
 }
 
 impl Session {
@@ -119,6 +124,7 @@ impl Session {
             audit: Vec::new(),
             dry_run: false,
             scope: None,
+            confirmed: false,
         }
     }
 
@@ -133,6 +139,7 @@ impl Session {
             audit: Vec::new(),
             dry_run: true,
             scope: self.scope.clone(),
+            confirmed: self.confirmed,
         }
     }
 

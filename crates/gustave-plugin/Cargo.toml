@@ -1,0 +1,22 @@
+[package]
+name = "gustave-plugin"
+description = "Plugin host of the Gustave CAD suite: plugin.toml manifest v0, the gustave-rpc v0 protocol over stdio, a process supervisor and proxy operations that run the batch returned by a plugin (ADR-0031, milestone PL0)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+gustave-api = { workspace = true }
+gustave-document = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -194,6 +194,20 @@ pub trait Operation: Send + Sync {
         session: &mut Session,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, OpError>;
+
+    /// Executes with access to the registry that dispatched the call. The registry always
+    /// calls this method; the default delegates to [`Operation::run`]. Operations that
+    /// run other operations as one step (plugin operations returning a batch, ADR-0031)
+    /// override it and use [`Registry::run_nested_batch`].
+    fn run_with(
+        &self,
+        registry: &Registry,
+        session: &mut Session,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, OpError> {
+        let _ = registry;
+        self.run(session, params)
+    }
 }
 
 type Handler<P, R> = dyn Fn(&mut Session, P) -> Result<R, OpError> + Send + Sync;
@@ -313,6 +327,74 @@ impl Registry {
         self.ops.insert(op.spec().id.clone(), Arc::new(op));
     }
 
+    /// Registers an operation unless its id is already taken: an extension never
+    /// replaces an operation of the core, of an application or of another plugin
+    /// (ADR-0031). The refusal carries [`codes::PLUGIN_ID_CONFLICT`] with the `op`.
+    pub fn try_register(&mut self, op: impl Operation + 'static) -> Result<(), OpError> {
+        let id = op.spec().id.clone();
+        if self.ops.contains_key(&id) {
+            return Err(OpError::Failed(
+                Fault::new(
+                    codes::PLUGIN_ID_CONFLICT,
+                    format!("operation `{id}` is already registered"),
+                )
+                .with("op", id.as_str()),
+            ));
+        }
+        self.ops.insert(id, Arc::new(op));
+        Ok(())
+    }
+
+    /// Runs `steps` as a `core.batch` **inside** the operation being executed: all or
+    /// nothing, one undo step labelled `label`, `$from` references between steps. No
+    /// policy check, recompute or audit here: the calling operation was authorized and
+    /// the registry recomputes and audits it once. The caller checks the risk of each
+    /// step ([`Registry::spec`]) and the project scope ([`Registry::confine`]) first.
+    pub fn run_nested_batch(
+        &self,
+        session: &mut Session,
+        label: Option<&str>,
+        steps: &[crate::BatchStep],
+    ) -> Result<serde_json::Value, OpError> {
+        let mut params = serde_json::json!({ "steps": steps });
+        if let Some(l) = label {
+            params["label"] = serde_json::json!(l);
+        }
+        crate::batch::run(self, session, params)
+    }
+
+    /// Applies the session's project scope to the parameters of a call
+    /// ([`crate::ProjectScope`], ADR-0016); unchanged without scope.
+    pub fn confine(
+        &self,
+        session: &Session,
+        id: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, OpError> {
+        crate::scope::confine_call(session, id, params)
+    }
+
+    /// Runs the handler of a **read** operation (risk [`Risk::Read`]) on the session: no
+    /// recompute of the registry, no audit (the read is part of the calling operation).
+    /// Refuses other risks with [`OpError::PermissionDenied`]. Answers the read callbacks
+    /// of a plugin process during one of its operations (ADR-0031).
+    pub fn run_read(
+        &self,
+        session: &mut Session,
+        id: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, OpError> {
+        let risk = self.op(id)?.spec().risk;
+        if risk != Risk::Read {
+            return Err(OpError::PermissionDenied {
+                op: id.to_string(),
+                risk,
+            });
+        }
+        let params = crate::scope::confine_call(session, id, params)?;
+        self.run_handler(session, id, params)
+    }
+
     /// All operation specs, sorted by id.
     pub fn specs(&self) -> Vec<&OperationSpec> {
         self.ops.values().map(|o| o.spec()).collect()
@@ -397,7 +479,7 @@ impl Registry {
             || op.spec().risk == Risk::Read
             || id.starts_with("core.history.")
         {
-            return op.run(session, params);
+            return op.run_with(self, session, params);
         }
         // Barre de reprise remontée : les objets créés sont insérés au milieu de l'arbre ;
         // les crochets d'insertion (raccorder une chaîne de fonctions…) s'appliquent dans
@@ -405,7 +487,7 @@ impl Registry {
         let before: std::collections::HashSet<gustave_document::ObjectId> =
             session.doc.objects().map(|o| o.id).collect();
         let mark = session.doc.begin_group();
-        let outcome = op.run(session, params).and_then(|r| {
+        let outcome = op.run_with(self, session, params).and_then(|r| {
             let created: Vec<gustave_document::ObjectId> = session
                 .doc
                 .objects()
@@ -446,7 +528,12 @@ impl Registry {
                 .map(|risk| (risk, p))
         });
         let (risk, outcome) = match checked {
-            Ok((risk, p)) => (risk, self.run_inner(session, id, p, opts)),
+            Ok((risk, p)) => {
+                let outer = std::mem::replace(&mut session.confirmed, opts.confirmed);
+                let out = self.run_inner(session, id, p, opts);
+                session.confirmed = outer;
+                (risk, out)
+            }
             Err(e) => (declared, Err(e)),
         };
         session.record_audit(audit_entry(

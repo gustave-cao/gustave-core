@@ -1,0 +1,12 @@
+# Plugin de test qui s'arrête dès son lancement (plantage au chargement).
+[plugin]
+id = "fix.broken"
+version = "0.1.0"
+api = "gustave-rpc@0"
+tier = "process"
+entry = ["python", "-c", "import sys; sys.stderr.write('boom at start\\n'); sys.exit(2)"]
+name = "Broken plugin"
+license = "Apache-2.0"
+
+[provides]
+operations = ["ext.fix.broken.anything"]

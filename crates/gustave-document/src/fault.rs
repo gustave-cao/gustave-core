@@ -87,6 +87,31 @@ pub mod codes {
     /// Dry run cancelled. Params: `op`.
     pub const OP_CANCELLED: &str = "op.cancelled";
 
+    /// Plugin (ADR-0031): an operation id is already registered (core, application or
+    /// another plugin). Params: `op`, `plugin` when known.
+    pub const PLUGIN_ID_CONFLICT: &str = "plugin.id_conflict";
+    /// Plugin: invalid `plugin.toml` or folder. Params: `plugin` (id or folder), `detail`.
+    pub const PLUGIN_INVALID_MANIFEST: &str = "plugin.invalid_manifest";
+    /// Plugin: its process could not be started. Params: `plugin`, `detail`.
+    pub const PLUGIN_START_FAILED: &str = "plugin.start_failed";
+    /// Plugin: its process exited during a call. Params: `plugin`, `status`, `stderr`
+    /// (last lines of its error output).
+    pub const PLUGIN_CRASHED: &str = "plugin.crashed";
+    /// Plugin: no answer within the delay; the process was stopped. Params: `plugin`,
+    /// `method`, `timeout_ms`.
+    pub const PLUGIN_TIMEOUT: &str = "plugin.timeout";
+    /// Plugin: disabled for this session after repeated failures. Params: `plugin`,
+    /// `failures`.
+    pub const PLUGIN_UNAVAILABLE: &str = "plugin.unavailable";
+    /// Plugin: message outside the `gustave-rpc` protocol. Params: `plugin`, `detail`.
+    pub const PLUGIN_PROTOCOL: &str = "plugin.protocol";
+    /// Plugin: an operation returned an unusable result (not `{steps, result}`, step
+    /// outside the declared risk…). Params: `plugin`, `op`, `detail`.
+    pub const PLUGIN_INVALID_RESULT: &str = "plugin.invalid_result";
+    /// Plugin: the operation reported an error without a code of its own namespace.
+    /// Params: `plugin`, `op`, `plugin_code` when given.
+    pub const PLUGIN_FAILED: &str = "plugin.failed";
+
     /// Sketch error: unknown entity. Params: `entity`.
     pub const SKETCH_UNKNOWN_ENTITY: &str = "sketch.unknown_entity";
     /// Sketch error: entity of the wrong kind. Params: `entity`, `expected`.
