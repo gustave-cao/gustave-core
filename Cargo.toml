@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89" # rusqlite 0.41 (SQLite 3.54, RUSTSEC-2026-0459) exige Rust 1.89
 license = "Apache-2.0"
 repository = "https://github.com/gustave-cao/gustave-core"
 authors = ["Gustave contributors"]
@@ -30,7 +30,7 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 toml = "0.8"
 uuid = { version = "1", features = ["v7", "serde"] }
 blake3 = "1"
-rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 schemars = { version = "0.8", features = ["preserve_order"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
