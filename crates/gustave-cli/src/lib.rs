@@ -3,6 +3,38 @@
 //! The `gustave` binary uses the core [`Toolkit`]; applications such as `monge` build
 //! their own binary by passing a toolkit extended with their operations and features.
 
+// Sortie standard : une sortie fermée (« … | head ») termine le programme sans message
+// au lieu de paniquer (doc 23, E-38). Ces macros remplacent `println!` et `print!` dans
+// ce fichier ; la décision porte sur le genre de l'erreur, pas sur son texte.
+macro_rules! println {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = writeln!(out, $($t)*) {
+            $crate::closed_output(e);
+        }
+    }};
+}
+
+macro_rules! print {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = write!(out, $($t)*) {
+            $crate::closed_output(e);
+        }
+    }};
+}
+
+/// A write to the standard output failed: a closed pipe ends the program quietly (the
+/// reader has what it wanted), any other error is reported.
+fn closed_output(e: std::io::Error) {
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        std::process::exit(0);
+    }
+    eprintln!("error: {e}");
+}
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use gustave_api::{ExecOptions, OpError, Policy};
@@ -292,7 +324,6 @@ pub fn main_with(tk: Toolkit) -> ExitCode {
 /// its own `env!("CARGO_PKG_VERSION")`, e.g. `0.1.0-alpha.1`).
 pub fn main_with_version(tk: Toolkit, version: &'static str) -> ExitCode {
     use clap::{CommandFactory, FromArgMatches};
-    quiet_broken_pipe();
     let matches = Cli::command()
         .name(tk.name)
         .bin_name(tk.name)
@@ -309,30 +340,6 @@ pub fn main_with_version(tk: Toolkit, version: &'static str) -> ExitCode {
             ExitCode::from(2)
         }
     }
-}
-
-/// A closed output pipe (`… | head`) ends the program quietly instead of a panic
-/// message (« failed printing to stdout: Broken pipe », doc 23 E-38): the reader has
-/// what it wanted.
-fn quiet_broken_pipe() {
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let text = info
-            .payload()
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| info.payload().downcast_ref::<&str>().copied())
-            .unwrap_or_default();
-        if is_broken_pipe(text) {
-            std::process::exit(0);
-        }
-        default(info);
-    }));
-}
-
-/// `true` for the panic message of a write to a closed pipe.
-fn is_broken_pipe(message: &str) -> bool {
-    message.contains("Broken pipe") || message.contains("os error 32")
 }
 
 /// Loads the installed plugins into the toolkit's registry (ADR-0031): their operations
@@ -708,16 +715,4 @@ fn run(cli: Cli, mut tk: Toolkit) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
-}
-
-#[cfg(test)]
-mod broken_pipe_tests {
-    #[test]
-    fn a_closed_pipe_is_recognised() {
-        // doc 23, E-38 : `ops describe … | head` paniquait.
-        assert!(super::is_broken_pipe(
-            "failed printing to stdout: Broken pipe (os error 32)"
-        ));
-        assert!(!super::is_broken_pipe("index out of bounds"));
-    }
 }
