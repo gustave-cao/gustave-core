@@ -644,10 +644,10 @@ impl Document {
                 o.suppressed = *value;
             }
             Change::SetRollback { old, new } => {
-                if let Some(id) = new {
-                    if !self.objects.contains_key(id) {
-                        return Err(DocError::NotFound(*id));
-                    }
+                if let Some(id) = new
+                    && !self.objects.contains_key(id)
+                {
+                    return Err(DocError::NotFound(*id));
                 }
                 // Les objets qui changent de côté de la barre (et leurs dépendants) sont à
                 // recalculer.

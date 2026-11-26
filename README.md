@@ -168,8 +168,8 @@ cargo deny check                            # licences, sources, avis de sécuri
 ```
 
 `rust-toolchain.toml` fixe la chaîne stable (rustfmt, clippy) ; la version minimale
-supportée est `rust-version` (1.85), vérifiée par le job CI « msrv ». `deny.toml` est
-identique dans tous les workspaces Rust (vérifié en CI).
+supportée est `rust-version` (1.89, exigée par rusqlite 0.41), vérifiée par le job CI
+« msrv ». `deny.toml` est identique dans tous les workspaces Rust (vérifié en CI).
 
 ## Limites connues
 

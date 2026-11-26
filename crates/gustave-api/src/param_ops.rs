@@ -479,15 +479,14 @@ pub(crate) fn register(r: &mut Registry) {
                 Value::Expr(src) => {
                     if let Ok(e) = gustave_expr::parse(src) {
                         let refs = e.references();
-                        if let (Some(only), true) = (refs.iter().next(), refs.len() == 1) {
-                            if only == src.trim()
-                                && s.doc.by_name(only).is_some_and(|x| x.kind == PARAMETER)
-                            {
-                                return Err(fail(format!(
-                                    "`{}.{}` is already linked to parameter `{only}`",
-                                    o.name, p.key
-                                )));
-                            }
+                        if let (Some(only), true) = (refs.iter().next(), refs.len() == 1)
+                            && only == src.trim()
+                            && s.doc.by_name(only).is_some_and(|x| x.kind == PARAMETER)
+                        {
+                            return Err(fail(format!(
+                                "`{}.{}` is already linked to parameter `{only}`",
+                                o.name, p.key
+                            )));
                         }
                     }
                     let q = gustave_document::EvalContext::evaluate_in(&s.doc, src).ok();

@@ -17,13 +17,13 @@ fn brute_force_deps(doc: &Document) -> Vec<(ObjectId, Vec<ObjectId>)> {
             let mut deps = o.inputs.clone();
             for v in o.props.values() {
                 deps.extend(v.referenced_ids());
-                if let Value::Expr(src) = v {
-                    if let Ok(e) = gustave_expr::parse(src) {
-                        for p in e.references() {
-                            let head = p.split('.').next().unwrap_or(&p).to_string();
-                            if let Some(id) = names.get(head.as_str()) {
-                                deps.push(*id);
-                            }
+                if let Value::Expr(src) = v
+                    && let Ok(e) = gustave_expr::parse(src)
+                {
+                    for p in e.references() {
+                        let head = p.split('.').next().unwrap_or(&p).to_string();
+                        if let Some(id) = names.get(head.as_str()) {
+                            deps.push(*id);
                         }
                     }
                 }

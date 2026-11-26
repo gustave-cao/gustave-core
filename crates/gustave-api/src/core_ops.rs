@@ -21,10 +21,10 @@ fn value_from_json(v: &serde_json::Value) -> Result<Value, OpError> {
         if let Some(e) = s.strip_prefix('=') {
             return Ok(Value::Expr(e.trim().to_string()));
         }
-        if let Ok(q) = s.parse::<Quantity>() {
-            if !q.dimension().is_none() {
-                return Ok(Value::Quantity(q));
-            }
+        if let Ok(q) = s.parse::<Quantity>()
+            && !q.dimension().is_none()
+        {
+            return Ok(Value::Quantity(q));
         }
     }
     Value::from_json(v).map_err(OpError::failed)

@@ -259,12 +259,12 @@ pub fn get_blob(path: &Path, hash: &str) -> Result<Option<Vec<u8>>, StorageError
             r.get(0)
         })
         .optional()?;
-    if let Some(d) = &data {
-        if blob_hash(d) != hash {
-            return Err(StorageError::Corrupt(format!(
-                "blob {hash} fails its integrity check"
-            )));
-        }
+    if let Some(d) = &data
+        && blob_hash(d) != hash
+    {
+        return Err(StorageError::Corrupt(format!(
+            "blob {hash} fails its integrity check"
+        )));
     }
     Ok(data)
 }

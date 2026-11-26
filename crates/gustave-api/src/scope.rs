@@ -350,15 +350,14 @@ impl ProjectScope {
             .peek()
             .map(|c| c.as_os_str().to_string_lossy().to_string());
         let folder_project = self.document.as_ref() == Some(root);
-        if let Some(first) = &first {
-            if INTERNAL_DIRS.contains(&first.as_str())
-                || (folder_project && PROJECT_FILES.contains(&first.as_str()))
-            {
-                return Err(ScopeError::new(
-                    ScopeViolation::ProtectedPath,
-                    format!("`{raw}` is an internal file of the project"),
-                ));
-            }
+        if let Some(first) = &first
+            && (INTERNAL_DIRS.contains(&first.as_str())
+                || (folder_project && PROJECT_FILES.contains(&first.as_str())))
+        {
+            return Err(ScopeError::new(
+                ScopeViolation::ProtectedPath,
+                format!("`{raw}` is an internal file of the project"),
+            ));
         }
         if self.is_document_file(&resolved) || relative.as_os_str().is_empty() {
             return Err(ScopeError::new(

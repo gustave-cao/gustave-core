@@ -257,17 +257,16 @@ pub(crate) fn solve_checked(
         conflicting,
         redundant,
     } = &report.status
+        && !conflicting.is_empty()
     {
-        if !conflicting.is_empty() {
-            return Err(over_constrained_fault(
-                format!(
-                    "conflicting constraints {conflicting:?}: {}",
-                    status_text(&report)
-                ),
-                redundant,
-                conflicting,
-            ));
-        }
+        return Err(over_constrained_fault(
+            format!(
+                "conflicting constraints {conflicting:?}: {}",
+                status_text(&report)
+            ),
+            redundant,
+            conflicting,
+        ));
     }
     if !report.converged {
         return Err(Fault::new(

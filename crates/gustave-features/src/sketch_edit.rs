@@ -264,10 +264,10 @@ pub fn infer_dimension(
             // Une ligne et sa propre extrémité : la longueur de la ligne (R-117), jamais
             // une distance point-ligne nulle.
             let (start, end) = s.line_points(*l).map_err(|e| e.to_string())?;
-            if let Sel::Point(p) = x {
-                if *p == start || *p == end {
-                    return points_dim(s, start, end, kind);
-                }
+            if let Sel::Point(p) = x
+                && (*p == start || *p == end)
+            {
+                return points_dim(s, start, end, kind);
             }
             if let (Sel::Circular(c), K::MinDistance | K::MaxDistance) = (x, kind) {
                 return Ok(Constraint::EdgeDistance {
@@ -821,16 +821,15 @@ fn delete(s: &mut Session, p: DeleteParams) -> Result<DeleteResult, OpError> {
     s.doc.recompute(&s.features);
     let (_, sketch) = sketch_obj(s, &p.sketch)?;
     // Seules des références externes sélectionnées : refus explicite (revue doc 19).
-    if let Some(first) = p.entities.first() {
-        if p.entities
+    if let Some(first) = p.entities.first()
+        && p.entities
             .iter()
             .all(|id| sketch.is_external(EntityId(*id)))
-        {
-            return Err(crate::sketch_draw::reference_refused(
-                "sketch.delete",
-                *first,
-            ));
-        }
+    {
+        return Err(crate::sketch_draw::reference_refused(
+            "sketch.delete",
+            *first,
+        ));
     }
     let set =
         deletion_set(&sketch, &p.entities).map_err(|m| OpError::invalid("sketch.delete", m))?;
@@ -897,23 +896,23 @@ fn set_driven(s: &mut Session, p: SetDrivenParams) -> Result<serde_json::Value, 
             ));
         }
         // Une cote nommée utilisée par d'autres ne devient pas une cote mesurée (lot I1).
-        if let Some(o) = s.doc.by_name(&p.sketch) {
-            if let Some(name) = crate::sketch_refs::dimension_name(o, p.constraint) {
-                let users = crate::sketch_refs::users_of(o, &name);
-                if !users.is_empty() {
-                    return Err(OpError::Failed(
-                        gustave_document::Fault::new(
-                            gustave_document::codes::SKETCH_DIMENSION_DRIVEN_SOURCE,
-                            format!(
-                                "`{name}` is used by {}: it cannot become a reference \
+        if let Some(o) = s.doc.by_name(&p.sketch)
+            && let Some(name) = crate::sketch_refs::dimension_name(o, p.constraint)
+        {
+            let users = crate::sketch_refs::users_of(o, &name);
+            if !users.is_empty() {
+                return Err(OpError::Failed(
+                    gustave_document::Fault::new(
+                        gustave_document::codes::SKETCH_DIMENSION_DRIVEN_SOURCE,
+                        format!(
+                            "`{name}` is used by {}: it cannot become a reference \
                                  (driven) dimension",
-                                users.join(", ")
-                            ),
-                        )
-                        .with("key", users[0].as_str())
-                        .with("name", name.as_str()),
-                    ));
-                }
+                            users.join(", ")
+                        ),
+                    )
+                    .with("key", users[0].as_str())
+                    .with("name", name.as_str()),
+                ));
             }
         }
         edit(s, &p.sketch, "Driven dimension", |sk_, props| {
