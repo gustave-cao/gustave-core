@@ -125,6 +125,8 @@ pub struct ProjectScope {
     document: Option<PathBuf>,
     /// Canonical paths of the other open projects (files or folders).
     others: Vec<PathBuf>,
+    /// Canonical paths never reachable (the user's configuration folder, ADR-0043).
+    protected: Vec<PathBuf>,
 }
 
 /// Files of a `.gustaveproj` folder that belong to the document itself.
@@ -237,7 +239,16 @@ impl ProjectScope {
             root: Some(root),
             document: Some(document),
             others: Vec::new(),
+            protected: Vec::new(),
         })
+    }
+
+    /// Declares a path the session can never reach, even under its root: the user's
+    /// configuration folder (preferences holding the permissions of language models,
+    /// ADR-0043), the folder of the running instances…
+    pub fn with_protected(mut self, path: &Path) -> Self {
+        self.protected.push(canonical_or_lexical(path));
+        self
     }
 
     /// Declares another open project (its document file or folder): the session can
@@ -337,6 +348,12 @@ impl ProjectScope {
                     format!("`{raw}` is outside the project folder"),
                 )
             });
+        }
+        if self.protected.iter().any(|o| resolved.starts_with(o)) {
+            return Err(ScopeError::new(
+                ScopeViolation::ProtectedPath,
+                format!("`{raw}` is a protected folder of the user"),
+            ));
         }
         if self.others.iter().any(|o| resolved.starts_with(o)) {
             return Err(ScopeError::new(
@@ -440,6 +457,141 @@ impl ProjectScope {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// Working folders a language model may open and create documents in (ADR-0043): the
+/// MCP server confines every document path (open, create, save as) to them.
+///
+/// Conception (français) : mêmes règles que [`ProjectScope::confine_path`] — pas de `..`,
+/// liens symboliques résolus (un lien qui sort d'une racine est refusé, un lien cassé
+/// aussi), chemin relatif résolu contre la première racine — sans la notion de
+/// document propre : plusieurs documents vivent sous une même racine. Les dossiers
+/// internes (`.git`, `.gustave`) et les dossiers protégés (configuration de
+/// l'utilisateur) restent hors d'atteinte, même sous une racine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceRoots {
+    roots: Vec<PathBuf>,
+    protected: Vec<PathBuf>,
+}
+
+impl WorkspaceRoots {
+    /// Roots from folders; folders that do not exist (or cannot be resolved) are
+    /// dropped, duplicates removed.
+    pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for r in roots {
+            if let Ok(c) = std::fs::canonicalize(&r)
+                && c.is_dir()
+                && !out.contains(&c)
+            {
+                out.push(c);
+            }
+        }
+        Self {
+            roots: out,
+            protected: Vec::new(),
+        }
+    }
+
+    /// Declares a folder that stays out of reach even under a root.
+    pub fn with_protected(mut self, path: &Path) -> Self {
+        let p = canonical_or_lexical(path);
+        if !self.protected.contains(&p) {
+            self.protected.push(p);
+        }
+        self
+    }
+
+    /// The canonical roots.
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// The protected folders.
+    pub fn protected(&self) -> &[PathBuf] {
+        &self.protected
+    }
+
+    /// `true` without any root: every path is refused.
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    /// `true` if the canonical `path` lies under a root (and is not protected).
+    pub fn contains(&self, path: &Path) -> bool {
+        self.confine(&path.to_string_lossy()).is_ok()
+    }
+
+    /// Confines a document path: the canonical absolute path under a root, or the
+    /// violation.
+    pub fn confine(&self, raw: &str) -> Result<PathBuf, ScopeError> {
+        if raw.trim().is_empty() || raw.contains('\0') {
+            return Err(ScopeError::new(
+                ScopeViolation::InvalidPath,
+                format!("invalid path {raw:?}"),
+            ));
+        }
+        let Some(first) = self.roots.first() else {
+            return Err(ScopeError::new(
+                ScopeViolation::NoProjectFolder,
+                format!(
+                    "`{raw}`: no working folder is allowed (the user sets them in the application)"
+                ),
+            ));
+        };
+        let p = Path::new(raw);
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(ScopeError::new(
+                ScopeViolation::PathTraversal,
+                format!("`{raw}` contains `..`"),
+            ));
+        }
+        let lexical = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            first.join(p)
+        };
+        let lexical_inside = self.roots.iter().any(|r| lexical.starts_with(r));
+        let outside = || {
+            ScopeError::new(
+                ScopeViolation::OutsideRoot,
+                format!("`{raw}` is outside the allowed working folders"),
+            )
+        };
+        let escape = || {
+            ScopeError::new(
+                ScopeViolation::SymlinkEscape,
+                format!(
+                    "`{raw}` leads outside the allowed working folders through a symbolic link"
+                ),
+            )
+        };
+        let resolved = match resolve(&lexical) {
+            Some(r) => r,
+            None if lexical_inside => return Err(escape()),
+            None => return Err(outside()),
+        };
+        let Some(root) = self.roots.iter().find(|r| resolved.starts_with(r)) else {
+            return Err(if lexical_inside { escape() } else { outside() });
+        };
+        if self.protected.iter().any(|o| resolved.starts_with(o)) {
+            return Err(ScopeError::new(
+                ScopeViolation::ProtectedPath,
+                format!("`{raw}` is a protected folder of the user"),
+            ));
+        }
+        let relative = resolved.strip_prefix(root).unwrap_or(Path::new(""));
+        if relative
+            .components()
+            .any(|c| INTERNAL_DIRS.contains(&c.as_os_str().to_string_lossy().as_ref()))
+        {
+            return Err(ScopeError::new(
+                ScopeViolation::ProtectedPath,
+                format!("`{raw}` is an internal folder of a project"),
+            ));
+        }
+        Ok(resolved)
     }
 }
 
@@ -658,5 +810,79 @@ mod tests {
         );
         assert!(has_path_params(&json!({"a": [{"target_path": "x"}]})));
         assert!(!has_path_params(&json!({"dir": "in", "name": "x"})));
+    }
+
+    /// Working folders of a language model (ADR-0043): inside a root accepted, outside
+    /// refused, `..` refused, internal and protected folders refused.
+    #[test]
+    fn workspace_roots_confine_document_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("work");
+        let outside = dir.path().join("elsewhere");
+        let config = root.join("config");
+        std::fs::create_dir_all(root.join("parts")).expect("mkdir");
+        std::fs::create_dir_all(root.join(".git")).expect("mkdir");
+        std::fs::create_dir_all(&outside).expect("mkdir");
+        std::fs::create_dir_all(&config).expect("mkdir");
+        let roots =
+            WorkspaceRoots::new([root.clone(), dir.path().join("missing")]).with_protected(&config);
+        assert_eq!(roots.roots().len(), 1, "missing folders are dropped");
+        let canon = std::fs::canonicalize(&root).expect("canon");
+        let ok = roots.confine("parts/a.gustave").expect("relative inside");
+        assert_eq!(ok, canon.join("parts/a.gustave"));
+        let abs = canon.join("b.gustaveproj");
+        assert_eq!(
+            roots.confine(&abs.to_string_lossy()).expect("absolute"),
+            abs
+        );
+        let v = |r: Result<PathBuf, ScopeError>| r.expect_err("refused").violation;
+        assert_eq!(
+            v(roots.confine(&outside.join("x.gustave").to_string_lossy())),
+            ScopeViolation::OutsideRoot
+        );
+        assert_eq!(
+            v(roots.confine("parts/../../x.gustave")),
+            ScopeViolation::PathTraversal
+        );
+        assert_eq!(
+            v(roots.confine(".git/x.gustave")),
+            ScopeViolation::ProtectedPath
+        );
+        assert_eq!(
+            v(roots.confine("config/prefs.gustave")),
+            ScopeViolation::ProtectedPath
+        );
+        assert_eq!(v(roots.confine("")), ScopeViolation::InvalidPath);
+        assert_eq!(
+            v(WorkspaceRoots::default().confine("a.gustave")),
+            ScopeViolation::NoProjectFolder
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("link")).expect("symlink");
+            assert_eq!(
+                v(roots.confine("link/x.gustave")),
+                ScopeViolation::SymlinkEscape
+            );
+            std::os::unix::fs::symlink(root.join("nowhere"), root.join("broken")).expect("symlink");
+            assert_eq!(v(roots.confine("broken")), ScopeViolation::SymlinkEscape);
+            std::os::unix::fs::symlink(root.join("parts"), root.join("inner")).expect("symlink");
+            assert!(
+                roots.confine("inner/a.gustave").is_ok(),
+                "a link inside stays inside"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_folders_are_out_of_reach_of_a_project() {
+        let (dir, s) = project();
+        let root = s.root().expect("root").to_path_buf();
+        let s = s.with_protected(&root.join("exports"));
+        let _keep = dir;
+        assert_eq!(
+            violation(s.confine_path("exports/a.dxf")),
+            ScopeViolation::ProtectedPath
+        );
     }
 }

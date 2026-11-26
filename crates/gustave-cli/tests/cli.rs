@@ -541,3 +541,53 @@ fn rollback_bar_insertion_and_move_on_both_formats() {
         assert_eq!(ok(&["eval", "Last.w", "-d", p(&doc)]).trim(), "12 mm");
     }
 }
+
+/// `mcp connect` without a running instance: `--no-fallback` fails, otherwise the files
+/// are served headless, several documents in the working folder (ADR-0043).
+#[test]
+fn mcp_connect_falls_back_to_headless_files() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("tmp");
+    let instances = dir.path().join("instances");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).expect("mkdir");
+    let out = Command::new(env!("CARGO_BIN_EXE_gustave"))
+        .args(["mcp", "connect", "--no-fallback"])
+        .env("GUSTAVE_MCP_DIR", &instances)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run");
+    assert!(!out.status.success());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gustave"))
+        .args(["mcp", "connect", "--root", p(&work)])
+        .env("GUSTAVE_MCP_DIR", &instances)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let input = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"documents_create","arguments":{"path":"a.gustave"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"documents_create","arguments":{"path":"b.gustave"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"core_parameter_set","arguments":{"name":"d","value":"3 mm","document":"a.gustave"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"documents_open","arguments":{"path":"/etc/passwd"}}}"#,
+    ]
+    .join("\n");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write");
+    let out = child.wait_with_output().expect("wait");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "{text}");
+    assert!(lines[1].contains("\"isError\":false") && lines[3].contains("\"isError\":false"));
+    assert!(lines[4].contains("outside-root"), "{}", lines[4]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("headless"));
+    let a = work.join("a.gustave");
+    assert_eq!(ok(&["eval", "d * 2", "-d", p(&a)]).trim(), "6 mm");
+    assert!(work.join("b.gustave").exists());
+}

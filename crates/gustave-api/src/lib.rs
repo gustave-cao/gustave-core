@@ -27,8 +27,8 @@ pub use registry::{
     Example, ExecOptions, ExecResult, OpError, Operation, OperationSpec, Registry, Risk, TypedOp,
 };
 pub use scope::{
-    INTERNAL_DIR, ProjectScope, ScopeError, ScopeViolation, has_path_params, is_path_key,
-    looks_like_uuid,
+    INTERNAL_DIR, ProjectScope, ScopeError, ScopeViolation, WorkspaceRoots, has_path_params,
+    is_path_key, looks_like_uuid,
 };
 pub use session::{AuditEntry, Policy, Session, origin_allows_coalescing};
 pub use summary::{document_summary, summary_markdown};

@@ -38,6 +38,24 @@ enum Profile {
 }
 
 impl Profile {
+    fn id(self) -> &'static str {
+        match self {
+            Profile::ReadOnly => "read-only",
+            Profile::Write => "write",
+            Profile::Trusted => "trusted",
+        }
+    }
+
+    /// Permissions of a language model for this profile (ADR-0043).
+    fn ai_policy(self) -> gustave_mcp::AiPolicy {
+        gustave_mcp::AiPolicy::from_profile(match self {
+            Profile::ReadOnly => gustave_mcp::Profile::ReadOnly,
+            Profile::Write => gustave_mcp::Profile::Interactive,
+            Profile::Trusted => gustave_mcp::Profile::Trusted,
+        })
+    }
+
+    #[allow(dead_code)]
     fn policy(self) -> Policy {
         match self {
             Profile::ReadOnly => Policy::READ_ONLY,
@@ -185,14 +203,11 @@ enum OpsCmd {
 
 #[derive(Subcommand)]
 enum McpCmd {
-    /// Serve MCP over stdio for one document (created if missing).
+    /// Serve MCP over stdio on documents read from and written to files (several at a
+    /// time; writes are saved at once).
     Serve {
-        /// Document path.
-        #[arg(short, long)]
-        doc: PathBuf,
-        /// Permission profile.
-        #[arg(long, value_enum, default_value = "write")]
-        profile: Profile,
+        #[command(flatten)]
+        opts: McpOpts,
         /// Serve the streamable HTTP transport on this loopback address instead of stdio
         /// (e.g. `127.0.0.1:7420`). A bearer token is printed on stderr.
         #[arg(long)]
@@ -201,6 +216,116 @@ enum McpCmd {
         #[arg(long, env = "GUSTAVE_MCP_TOKEN")]
         token: Option<String>,
     },
+    /// Bridge stdio to the running application (its documents, its permissions and
+    /// confirmations); without a running instance, serve the files headless as `serve`
+    /// does. For an MCP client: `claude mcp add <app> -- <app>-cli mcp connect`.
+    Connect {
+        #[command(flatten)]
+        opts: McpOpts,
+        /// Fail instead of serving headless when no instance is running.
+        #[arg(long)]
+        no_fallback: bool,
+    },
+}
+
+/// Options of the headless MCP server (`serve`, and `connect` without an instance).
+#[derive(clap::Args)]
+struct McpOpts {
+    /// Document opened at start (created if missing); its folder is a working folder.
+    #[arg(short, long)]
+    doc: Option<PathBuf>,
+    /// Working folder where documents may be opened and created (repeatable; default:
+    /// the current folder).
+    #[arg(long = "root", value_name = "DIR")]
+    roots: Vec<PathBuf>,
+    /// Permission profile of the model (headless mode; a running application uses its
+    /// own settings).
+    #[arg(long, value_enum, default_value = "write")]
+    profile: Profile,
+    /// Keep writes in memory until `documents_save` (default: saved at once).
+    #[arg(long)]
+    no_autosave: bool,
+}
+
+fn load_for_mcp(p: &Path) -> std::result::Result<Document, String> {
+    load_document(p).map_err(|e| format!("{e:#}"))
+}
+
+fn save_for_mcp(d: &Document, p: &Path) -> std::result::Result<(), String> {
+    save_document(d, p).map_err(|e| format!("{e:#}"))
+}
+
+/// The headless MCP server of `mcp serve` / `mcp connect` (ADR-0043): working folders
+/// from `--root`, the folder of `--doc`, else the current folder; the user's
+/// configuration folder is protected.
+fn headless_server(
+    tk: Toolkit,
+    opts: &McpOpts,
+) -> Result<gustave_mcp::McpServer<gustave_mcp::FileBackend>> {
+    let mut roots = opts.roots.clone();
+    if let Some(d) = &opts.doc {
+        let parent = d
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        roots.push(parent);
+    }
+    if roots.is_empty() {
+        roots.push(std::env::current_dir()?);
+    }
+    let mut workspace = gustave_api::WorkspaceRoots::new(roots);
+    for p in protected_folders() {
+        workspace = workspace.with_protected(&p);
+    }
+    let features = tk.features;
+    let make: gustave_mcp::backend::SessionFn = std::sync::Arc::new(move |d| {
+        let mut s = gustave_api::Session::new(d, "mcp");
+        s.features = features();
+        s
+    });
+    let mut backend = gustave_mcp::FileBackend::new(workspace, load_for_mcp, save_for_mcp, make)
+        .with_autosave(!opts.no_autosave);
+    if let Some(doc) = &opts.doc {
+        use gustave_mcp::Backend;
+        if doc.exists() {
+            let canon = doc.canonicalize()?;
+            backend
+                .open(&canon)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", doc.display()))?;
+        } else {
+            backend
+                .create(Some(doc), "untitled")
+                .map_err(|e| anyhow::anyhow!("{}: {e}", doc.display()))?;
+        }
+    }
+    let policy = gustave_mcp::SharedPolicy::new(opts.profile.ai_policy());
+    Ok(gustave_mcp::McpServer::new(tk.registry, backend, policy))
+}
+
+/// Folders a language model never reaches: the user's configuration (preferences and
+/// permissions) and the instance files of the running applications.
+pub fn protected_folders() -> Vec<PathBuf> {
+    let var = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let mut out = Vec::new();
+    if cfg!(windows) {
+        out.extend(var("APPDATA").map(|d| d.join("gustave")));
+    } else if cfg!(target_os = "macos") {
+        out.extend(var("HOME").map(|h| h.join("Library/Application Support/org.gustave.gustave")));
+    } else {
+        out.extend(
+            var("XDG_CONFIG_HOME")
+                .filter(|p| p.is_absolute())
+                .or_else(|| var("HOME").map(|h| h.join(".config")))
+                .map(|d| d.join("gustave")),
+        );
+    }
+    out.extend(gustave_mcp::socket::instances_dir());
+    out
 }
 
 /// A document is a folder (or `*.gustaveproj`) or a SQLite `.gustave` file.
@@ -643,44 +768,51 @@ fn run(cli: Cli, mut tk: Toolkit) -> Result<ExitCode> {
                 return Ok(ExitCode::from(1));
             }
         }
-        Command::Mcp {
-            cmd:
-                McpCmd::Serve {
-                    doc,
-                    profile,
-                    http,
-                    token,
-                },
-        } => {
-            let d = if doc.exists() {
-                load_document(&doc)?
-            } else {
-                Document::new("untitled")
-            };
-            let mut session = tk.session(d, "mcp").with_policy(profile.policy());
-            // L'agent externe est confiné au projet servi (ADR-0016).
-            session.scope = Some(std::sync::Arc::new(
-                gustave_api::ProjectScope::for_document(&doc)
-                    .with_context(|| format!("project folder of {}", doc.display()))?,
-            ));
-            let path = doc.clone();
-            let persist: gustave_mcp::PersistFn =
-                Box::new(move |d: &Document| save_document(d, &path).map_err(|e| e.to_string()));
-            let mut server = gustave_mcp::McpServer::new(tk.registry, session, Some(persist));
-            match http {
-                Some(addr) => {
-                    let token = token.unwrap_or_else(gustave_mcp::generate_token);
-                    server.serve_http(addr, &token, None, |a| {
-                        eprintln!("MCP endpoint: http://{a}/mcp");
-                        eprintln!("Authorization: Bearer {token}");
-                    })?;
-                }
-                None => {
-                    let stdin = std::io::stdin();
-                    server.serve(stdin.lock(), std::io::stdout())?;
+        Command::Mcp { cmd } => match cmd {
+            McpCmd::Serve { opts, http, token } => {
+                let mut server = headless_server(tk, &opts)?;
+                match http {
+                    Some(addr) => {
+                        let token = token.unwrap_or_else(gustave_mcp::generate_token);
+                        server.serve_http(addr, &token, None, |a| {
+                            eprintln!("MCP endpoint: http://{a}/mcp");
+                            eprintln!("Authorization: Bearer {token}");
+                        })?;
+                    }
+                    None => {
+                        let stdin = std::io::stdin();
+                        server.serve(stdin.lock(), std::io::stdout())?;
+                    }
                 }
             }
-        }
+            McpCmd::Connect { opts, no_fallback } => {
+                let running = gustave_mcp::socket::instances_dir()
+                    .and_then(|d| gustave_mcp::socket::connect_running(&d, tk.name));
+                match running {
+                    Some((info, stream)) => {
+                        eprintln!(
+                            "{}: connected to the running instance (pid {}); its permissions apply",
+                            tk.name, info.pid
+                        );
+                        if opts.doc.is_some() {
+                            eprintln!("{}: --doc ignored: use documents_open", tk.name);
+                        }
+                        gustave_mcp::socket::bridge(stream, std::io::stdin(), std::io::stdout())?;
+                    }
+                    None if no_fallback => bail!("no running {} instance", tk.name),
+                    None => {
+                        eprintln!(
+                            "{}: no running instance, serving the files headless (profile {})",
+                            tk.name,
+                            opts.profile.id()
+                        );
+                        let mut server = headless_server(tk, &opts)?;
+                        let stdin = std::io::stdin();
+                        server.serve(stdin.lock(), std::io::stdout())?;
+                    }
+                }
+            }
+        },
     }
     Ok(ExitCode::SUCCESS)
 }

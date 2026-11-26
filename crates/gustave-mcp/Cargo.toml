@@ -11,11 +11,13 @@ authors.workspace = true
 [dependencies]
 gustave-api = { workspace = true }
 gustave-document = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tiny_http = "0.12"
 
 [dev-dependencies]
 tempfile = "3"
+gustave-storage = { workspace = true }
 
 [lints]
 workspace = true
