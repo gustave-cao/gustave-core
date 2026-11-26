@@ -54,15 +54,6 @@ impl Profile {
             Profile::Trusted => gustave_mcp::Profile::Trusted,
         })
     }
-
-    #[allow(dead_code)]
-    fn policy(self) -> Policy {
-        match self {
-            Profile::ReadOnly => Policy::READ_ONLY,
-            Profile::Write => Policy::WRITE,
-            Profile::Trusted => Policy::TRUSTED,
-        }
-    }
 }
 
 #[derive(Subcommand)]

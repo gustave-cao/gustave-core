@@ -118,7 +118,7 @@ pub fn discover(dir: &Path, app: &str) -> Vec<InstanceInfo> {
         .filter_map(|t| serde_json::from_str::<InstanceInfo>(&t).ok())
         .filter(|i| i.app == app && i.addr.ip().is_loopback())
         .collect();
-    out.sort_by(|a, b| b.started.cmp(&a.started));
+    out.sort_by_key(|i| std::cmp::Reverse(i.started));
     out
 }
 
