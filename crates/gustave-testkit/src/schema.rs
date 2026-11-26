@@ -81,27 +81,27 @@ fn check(root: &J, schema: &J, v: &J, at: &str, errors: &mut Vec<String>, depth:
         }
         _ => {}
     }
-    if let Some(J::Array(options)) = s.get("enum") {
-        if !options.contains(v) {
-            push(format!("{v} is not one of {options:?}"));
-        }
+    if let Some(J::Array(options)) = s.get("enum")
+        && !options.contains(v)
+    {
+        push(format!("{v} is not one of {options:?}"));
     }
-    if let Some(c) = s.get("const") {
-        if c != v {
-            push(format!("expected {c}, got {v}"));
-        }
+    if let Some(c) = s.get("const")
+        && c != v
+    {
+        push(format!("expected {c}, got {v}"));
     }
     if let J::String(text) = v {
         let len = text.chars().count() as u64;
-        if let Some(min) = s.get("minLength").and_then(J::as_u64) {
-            if len < min {
-                push(format!("string shorter than {min}"));
-            }
+        if let Some(min) = s.get("minLength").and_then(J::as_u64)
+            && len < min
+        {
+            push(format!("string shorter than {min}"));
         }
-        if let Some(max) = s.get("maxLength").and_then(J::as_u64) {
-            if len > max {
-                push(format!("string longer than {max}"));
-            }
+        if let Some(max) = s.get("maxLength").and_then(J::as_u64)
+            && len > max
+        {
+            push(format!("string longer than {max}"));
         }
         if let Some(p) = s.get("pattern").and_then(J::as_str) {
             match regex_lite::Regex::new(p) {
@@ -112,15 +112,15 @@ fn check(root: &J, schema: &J, v: &J, at: &str, errors: &mut Vec<String>, depth:
         }
     }
     if let Some(n) = v.as_f64() {
-        if let Some(min) = s.get("minimum").and_then(J::as_f64) {
-            if n < min {
-                push(format!("{n} < minimum {min}"));
-            }
+        if let Some(min) = s.get("minimum").and_then(J::as_f64)
+            && n < min
+        {
+            push(format!("{n} < minimum {min}"));
         }
-        if let Some(max) = s.get("maximum").and_then(J::as_f64) {
-            if n > max {
-                push(format!("{n} > maximum {max}"));
-            }
+        if let Some(max) = s.get("maximum").and_then(J::as_f64)
+            && n > max
+        {
+            push(format!("{n} > maximum {max}"));
         }
     }
     errors.append(&mut errors_here);
@@ -164,15 +164,15 @@ fn check(root: &J, schema: &J, v: &J, at: &str, errors: &mut Vec<String>, depth:
                 check(root, sub, child, &format!("{at}/{i}"), errors, depth + 1);
             }
         }
-        if let Some(min) = s.get("minItems").and_then(J::as_u64) {
-            if (items.len() as u64) < min {
-                errors.push(format!("{at}: fewer than {min} items"));
-            }
+        if let Some(min) = s.get("minItems").and_then(J::as_u64)
+            && (items.len() as u64) < min
+        {
+            errors.push(format!("{at}: fewer than {min} items"));
         }
-        if let Some(max) = s.get("maxItems").and_then(J::as_u64) {
-            if items.len() as u64 > max {
-                errors.push(format!("{at}: more than {max} items"));
-            }
+        if let Some(max) = s.get("maxItems").and_then(J::as_u64)
+            && items.len() as u64 > max
+        {
+            errors.push(format!("{at}: more than {max} items"));
         }
     }
     let passes = |sub: &J| {
@@ -185,10 +185,10 @@ fn check(root: &J, schema: &J, v: &J, at: &str, errors: &mut Vec<String>, depth:
             check(root, sub, v, at, errors, depth + 1);
         }
     }
-    if let Some(J::Array(any)) = s.get("anyOf") {
-        if !any.iter().any(passes) {
-            errors.push(format!("{at}: matches none of anyOf"));
-        }
+    if let Some(J::Array(any)) = s.get("anyOf")
+        && !any.iter().any(passes)
+    {
+        errors.push(format!("{at}: matches none of anyOf"));
     }
     if let Some(J::Array(one)) = s.get("oneOf") {
         let n = one.iter().filter(|sub| passes(sub)).count();
@@ -198,10 +198,10 @@ fn check(root: &J, schema: &J, v: &J, at: &str, errors: &mut Vec<String>, depth:
             ));
         }
     }
-    if let Some(not) = s.get("not") {
-        if passes(not) {
-            errors.push(format!("{at}: matches a `not` schema"));
-        }
+    if let Some(not) = s.get("not")
+        && passes(not)
+    {
+        errors.push(format!("{at}: matches a `not` schema"));
     }
 }
 

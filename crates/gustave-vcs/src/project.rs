@@ -174,22 +174,20 @@ fn key_order<'a>(text: &str, keys: impl Iterator<Item = &'a String>) -> HashMap<
             in_props = l == "[props]";
             continue;
         }
-        if in_props {
-            if let Some((_, k)) = written.iter().find(|(w, _)| {
+        if in_props
+            && let Some((_, k)) = written.iter().find(|(w, _)| {
                 l.strip_prefix(w.as_str())
                     .is_some_and(|r| r.trim_start().starts_with(['=', '.']))
-            }) {
-                let n = order.len();
-                order.entry((*k).clone()).or_insert(n);
-                continue;
-            }
+            })
+        {
+            let n = order.len();
+            order.entry((*k).clone()).or_insert(n);
+            continue;
         }
-        if in_props {
-            if let Some((k, _)) = l.split_once('=') {
-                let k = k.trim().trim_matches('"').to_string();
-                let n = order.len();
-                order.entry(k).or_insert(n);
-            }
+        if in_props && let Some((k, _)) = l.split_once('=') {
+            let k = k.trim().trim_matches('"').to_string();
+            let n = order.len();
+            order.entry(k).or_insert(n);
         }
     }
     order

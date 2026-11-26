@@ -46,14 +46,14 @@ impl Document {
                 continue;
             }
             for (k, v) in &o.props {
-                if let Value::Expr(src) = v {
-                    if parsed_expr(src).refs.iter().any(|p| path_head(p) == name) {
-                        out.push(ExpressionUse {
-                            object: u,
-                            key: k.clone(),
-                            source: src.clone(),
-                        });
-                    }
+                if let Value::Expr(src) = v
+                    && parsed_expr(src).refs.iter().any(|p| path_head(p) == name)
+                {
+                    out.push(ExpressionUse {
+                        object: u,
+                        key: k.clone(),
+                        source: src.clone(),
+                    });
                 }
             }
         }
@@ -272,13 +272,13 @@ pub fn explain_state(doc: &Document, id: ObjectId) -> Option<ExprProblem> {
             }
             // Expressions de l'objet, dans l'ordre des propriétés : la première qui échoue.
             for (k, v) in &o.props {
-                if let Value::Expr(src) = v {
-                    if let Some(mut p) = explain_expression(doc, src) {
-                        if o.kind != "core.parameter" {
-                            p.message = format!("`{k}`: {}", p.message);
-                        }
-                        return Some(p);
+                if let Value::Expr(src) = v
+                    && let Some(mut p) = explain_expression(doc, src)
+                {
+                    if o.kind != "core.parameter" {
+                        p.message = format!("`{k}`: {}", p.message);
                     }
+                    return Some(p);
                 }
             }
             if let (true, Some(Value::Text(unit))) =

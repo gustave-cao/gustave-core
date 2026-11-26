@@ -1465,16 +1465,16 @@ fn draw(s: &mut Session, p: DrawParams) -> Result<DrawResult, OpError> {
     }
     let mut trial = sketch.clone();
     let solved = solve_checked(&mut trial, &object, |v, l| eval_in(&s.doc, v, l));
-    if let Err(m) = &solved {
-        if !was_error {
-            return Err(crate::sketch::would_break(
-                format!(
-                    "drawing this {} would break the sketch: {m}",
-                    p.shape.name()
-                ),
-                m.clone(),
-            ));
-        }
+    if let Err(m) = &solved
+        && !was_error
+    {
+        return Err(crate::sketch::would_break(
+            format!(
+                "drawing this {} would break the sketch: {m}",
+                p.shape.name()
+            ),
+            m.clone(),
+        ));
     }
     // Cotes tapées placées contre la forme (revue doc 19, R-118) : sans position,
     // l'affichage les rangerait au bord de toute l'esquisse, loin de la forme.
@@ -1525,14 +1525,14 @@ fn drag_point(s: &mut Session, p: DragParams) -> Result<DragResult, OpError> {
         })
         .map_err(|e| invalid("sketch.drag_point", e.to_string()))?;
         report = sk_.solve();
-        if let gustave_sketch::SketchStatus::OverConstrained { conflicting, .. } = &report.status {
-            if !conflicting.is_empty() {
-                return Err(OpError::failed(format!(
-                    "point {} cannot be made coincident with point {other}: conflicting \
+        if let gustave_sketch::SketchStatus::OverConstrained { conflicting, .. } = &report.status
+            && !conflicting.is_empty()
+        {
+            return Err(OpError::failed(format!(
+                "point {} cannot be made coincident with point {other}: conflicting \
                      constraints {conflicting:?}",
-                    p.point
-                )));
-            }
+                p.point
+            )));
         }
     }
     if !report.converged {

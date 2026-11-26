@@ -174,10 +174,10 @@ impl Transaction<'_> {
     /// non-global object after it are rolled back), `None` puts it at the end (everything
     /// is evaluated). One recorded change (undoable).
     pub fn set_rollback(&mut self, first_rolled_back: Option<ObjectId>) -> Result<(), DocError> {
-        if let Some(id) = first_rolled_back {
-            if self.doc.get(id).is_none() {
-                return Err(DocError::NotFound(id));
-            }
+        if let Some(id) = first_rolled_back
+            && self.doc.get(id).is_none()
+        {
+            return Err(DocError::NotFound(id));
         }
         // Barre « au-dessus de rien » = barre en fin de document.
         let old = self.doc.rollback();

@@ -148,22 +148,24 @@ impl Session {
     /// (`repeat` incremented, last parameters and outcome kept) when both succeeded or both
     /// failed, only for human interface origins ([`origin_allows_coalescing`]).
     pub fn record_audit(&mut self, entry: AuditEntry) {
-        if entry.interactive && entry.dry_run && origin_allows_coalescing(&entry.origin) {
-            if let Some(last) = self.audit.last_mut() {
-                // Succès et échecs ne sont pas mélangés : une série d'aperçus refusés reste
-                // distincte d'une série acceptée.
-                if last.interactive
-                    && last.dry_run
-                    && last.op == entry.op
-                    && last.origin == entry.origin
-                    && (last.outcome == "ok") == (entry.outcome == "ok")
-                {
-                    last.repeat = last.repeat.saturating_add(1);
-                    last.params = entry.params;
-                    last.outcome = entry.outcome;
-                    last.risk = last.risk.max(entry.risk);
-                    return;
-                }
+        if entry.interactive
+            && entry.dry_run
+            && origin_allows_coalescing(&entry.origin)
+            && let Some(last) = self.audit.last_mut()
+        {
+            // Succès et échecs ne sont pas mélangés : une série d'aperçus refusés reste
+            // distincte d'une série acceptée.
+            if last.interactive
+                && last.dry_run
+                && last.op == entry.op
+                && last.origin == entry.origin
+                && (last.outcome == "ok") == (entry.outcome == "ok")
+            {
+                last.repeat = last.repeat.saturating_add(1);
+                last.params = entry.params;
+                last.outcome = entry.outcome;
+                last.risk = last.risk.max(entry.risk);
+                return;
             }
         }
         self.audit.push(entry);

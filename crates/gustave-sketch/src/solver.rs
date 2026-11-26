@@ -563,8 +563,8 @@ impl Solver<'_> {
                     - (0..jt.cols)
                         .map(|j| (r[j] + dot(jt.col(j), &dx)).powi(2))
                         .sum::<f64>();
-                if kind < 2 {
-                    if let Some(acc) = self.geodesic_acceleration(
+                if kind < 2
+                    && let Some(acc) = self.geodesic_acceleration(
                         comp,
                         x,
                         &r,
@@ -574,10 +574,10 @@ impl Solver<'_> {
                         &qr,
                         jjt.as_ref(),
                         lambda,
-                    ) {
-                        for (d, a) in dx.iter_mut().zip(&acc) {
-                            *d += 0.5 * a;
-                        }
+                    )
+                {
+                    for (d, a) in dx.iter_mut().zip(&acc) {
+                        *d += 0.5 * a;
                     }
                 }
                 let step = sq_norm(&dx).sqrt();
@@ -820,12 +820,13 @@ impl Solver<'_> {
                 if s_init != s_stall {
                     flips.push((i, -s_init));
                 }
-                if let Some((p, _, _)) = self.sys.point_and_line(i) {
-                    if self.sys.col[p.0] != NO_COL && self.sys.col[p.1] != NO_COL {
-                        // The reflected start lies on the side opposite to the start: force
-                        // that side during the first solve.
-                        reflects.push(Restart::Reflect(i, -s_init));
-                    }
+                if let Some((p, _, _)) = self.sys.point_and_line(i)
+                    && self.sys.col[p.0] != NO_COL
+                    && self.sys.col[p.1] != NO_COL
+                {
+                    // The reflected start lies on the side opposite to the start: force
+                    // that side during the first solve.
+                    reflects.push(Restart::Reflect(i, -s_init));
                 }
             }
             if let Some((p, q)) = self.sys.distance_points(i) {
@@ -1405,12 +1406,11 @@ impl Sketch {
                 let mut on = BTreeSet::new();
                 for (l, y) in coeffs.iter().enumerate() {
                     let s = qr.selected[l];
-                    if (y * qr.col_norm[s]).abs() > 1e-6 * norm_j {
-                        if let Some(d) = source_id(comp.hard[s]) {
-                            if d != c {
-                                on.insert(d);
-                            }
-                        }
+                    if (y * qr.col_norm[s]).abs() > 1e-6 * norm_j
+                        && let Some(d) = source_id(comp.hard[s])
+                        && d != c
+                    {
+                        on.insert(d);
                     }
                 }
                 let consistent = r[j].abs() <= tol;

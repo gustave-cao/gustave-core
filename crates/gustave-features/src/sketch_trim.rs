@@ -535,13 +535,13 @@ fn run_edit(
     for c in &removed {
         object.props.shift_remove(&format!("dim_{}", c.0));
     }
-    if let Err(m) = solve_checked(&mut trial, &object, |v, l| eval_in(&s.doc, v, l)) {
-        if !was_error {
-            return Err(crate::sketch::would_break(
-                format!("this would break the sketch: {m}"),
-                m,
-            ));
-        }
+    if let Err(m) = solve_checked(&mut trial, &object, |v, l| eval_in(&s.doc, v, l))
+        && !was_error
+    {
+        return Err(crate::sketch::would_break(
+            format!("this would break the sketch: {m}"),
+            m,
+        ));
     }
     let snapshot = s.doc.get(oid).cloned();
     let outputs = s.doc.outputs(oid).cloned();

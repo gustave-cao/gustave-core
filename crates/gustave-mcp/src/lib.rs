@@ -210,14 +210,15 @@ impl McpServer {
         );
         Ok(match outcome {
             Ok(res) => {
-                if !res.dry_run && risk != Risk::Read && !res.changes.is_empty() {
-                    if let Some(p) = self.persist.as_mut() {
-                        if let Err(e) = p(&self.session.doc) {
-                            return Ok(tool_error(&format!(
-                                "operation applied but saving failed: {e}"
-                            )));
-                        }
-                    }
+                if !res.dry_run
+                    && risk != Risk::Read
+                    && !res.changes.is_empty()
+                    && let Some(p) = self.persist.as_mut()
+                    && let Err(e) = p(&self.session.doc)
+                {
+                    return Ok(tool_error(&format!(
+                        "operation applied but saving failed: {e}"
+                    )));
                 }
                 let structured = serde_json::to_value(&res).unwrap_or(Value::Null);
                 json!({
@@ -261,24 +262,24 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let own = format!("gustave://doc/{}/", self.session.doc.meta.id);
-        if let Some(rest) = uri.strip_prefix("gustave://doc/") {
-            if !uri.starts_with(&own) {
-                // Ressource d'un autre projet : refus typé, inscrit au journal d'audit.
-                let doc = rest.split('/').next().unwrap_or_default();
-                let refusal = gustave_api::ScopeError {
-                    violation: gustave_api::ScopeViolation::OtherDocument,
-                    detail: format!("`{doc}` is not the document of this session"),
-                };
-                let e = refusal.into_op_error("mcp.resources.read");
-                self.session.record_audit(gustave_api::AuditEntry::note(
-                    "mcp.resources.read",
-                    Risk::Read,
-                    &self.session.origin,
-                    json!({"uri": uri}),
-                    e.to_string(),
-                ));
-                return Err((-32002, e.to_string()));
-            }
+        if let Some(rest) = uri.strip_prefix("gustave://doc/")
+            && !uri.starts_with(&own)
+        {
+            // Ressource d'un autre projet : refus typé, inscrit au journal d'audit.
+            let doc = rest.split('/').next().unwrap_or_default();
+            let refusal = gustave_api::ScopeError {
+                violation: gustave_api::ScopeViolation::OtherDocument,
+                detail: format!("`{doc}` is not the document of this session"),
+            };
+            let e = refusal.into_op_error("mcp.resources.read");
+            self.session.record_audit(gustave_api::AuditEntry::note(
+                "mcp.resources.read",
+                Risk::Read,
+                &self.session.origin,
+                json!({"uri": uri}),
+                e.to_string(),
+            ));
+            return Err((-32002, e.to_string()));
         }
         if uri != "gustave://document/summary" && uri != format!("{own}summary") {
             return Err((-32002, format!("resource not found: {uri}")));

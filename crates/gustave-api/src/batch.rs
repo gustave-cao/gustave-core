@@ -96,26 +96,26 @@ fn substitute(
 ) -> Result<(), OpError> {
     match v {
         serde_json::Value::Object(m) => {
-            if m.len() == 1 {
-                if let Some(serde_json::Value::String(r)) = m.get("$from") {
-                    let (n, pointer) = match r.split_once('/') {
-                        Some((n, p)) => (n, format!("/{p}")),
-                        None => (r.as_str(), String::new()),
-                    };
-                    let bad = || invalid(format!("step {step}: cannot resolve `$from: {r}`"));
-                    let n: usize = n.trim().parse().map_err(|_| bad())?;
-                    if n >= step {
-                        return Err(invalid(format!(
-                            "step {step}: `$from` must refer to an earlier step"
-                        )));
-                    }
-                    *v = results
-                        .get(n)
-                        .and_then(|res| res.pointer(&pointer))
-                        .cloned()
-                        .ok_or_else(bad)?;
-                    return Ok(());
+            if m.len() == 1
+                && let Some(serde_json::Value::String(r)) = m.get("$from")
+            {
+                let (n, pointer) = match r.split_once('/') {
+                    Some((n, p)) => (n, format!("/{p}")),
+                    None => (r.as_str(), String::new()),
+                };
+                let bad = || invalid(format!("step {step}: cannot resolve `$from: {r}`"));
+                let n: usize = n.trim().parse().map_err(|_| bad())?;
+                if n >= step {
+                    return Err(invalid(format!(
+                        "step {step}: `$from` must refer to an earlier step"
+                    )));
                 }
+                *v = results
+                    .get(n)
+                    .and_then(|res| res.pointer(&pointer))
+                    .cloned()
+                    .ok_or_else(bad)?;
+                return Ok(());
             }
             for x in m.values_mut() {
                 substitute(x, results, step)?;
