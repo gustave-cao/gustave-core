@@ -7,6 +7,7 @@ esquisse/solveur, modèle de document, stockage, représentation Git, registre d
 CLI et serveur MCP.
 
 - Licence : Apache-2.0
+- Copyright 2026 Gustave contributors — Apache-2.0 (`LICENSE`, `NOTICE`)
 - Spécification : `docs/01-ARCHITECTURE.md`, `docs/02-DEPOTS-ET-STRUCTURE.md §2`,
   ADR-0007 (format compatible Git), ADR-0009 (registre d'opérations), ADR-0012 (opérations
   composées, aperçus, gardes de suppression, objets créés), ADR-0015 (barre de reprise,
