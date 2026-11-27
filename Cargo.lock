@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gustave-document",
  "gustave-expr",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-document"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gustave-expr",
  "gustave-units",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-expr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "approx",
  "gustave-units",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-features"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "divan",
  "gustave-api",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-geom"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "approx",
  "gustave-math",
@@ -466,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-math"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "approx",
  "proptest",
@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gustave-api",
  "gustave-document",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-plugin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gustave-api",
  "gustave-document",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-sketch"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gustave-math",
  "proptest",
@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "gustave-document",
@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-testkit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gustave-document",
  "gustave-geom",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-units"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "approx",
  "proptest",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "gustave-vcs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gustave-document",
  "gustave-testkit",

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89" # rusqlite 0.41 (SQLite 3.54, RUSTSEC-2026-0459) exige Rust 1.89
 license = "Apache-2.0"
