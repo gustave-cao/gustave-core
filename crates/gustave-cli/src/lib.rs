@@ -3,6 +3,38 @@
 //! The `gustave` binary uses the core [`Toolkit`]; applications such as `monge` build
 //! their own binary by passing a toolkit extended with their operations and features.
 
+// Sortie standard : une sortie fermée (« … | head ») termine le programme sans message
+// au lieu de paniquer (doc 23, E-38). Ces macros remplacent `println!` et `print!` dans
+// ce fichier ; la décision porte sur le genre de l'erreur, pas sur son texte.
+macro_rules! println {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = writeln!(out, $($t)*) {
+            $crate::closed_output(e);
+        }
+    }};
+}
+
+macro_rules! print {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = write!(out, $($t)*) {
+            $crate::closed_output(e);
+        }
+    }};
+}
+
+/// A write to the standard output failed: a closed pipe ends the program quietly (the
+/// reader has what it wanted), any other error is reported.
+fn closed_output(e: std::io::Error) {
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        std::process::exit(0);
+    }
+    eprintln!("error: {e}");
+}
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use gustave_api::{ExecOptions, OpError, Policy};
